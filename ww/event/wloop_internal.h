@@ -14,7 +14,9 @@ enum
     kNioReadDropped = -2
 };
 
-/* Both posts copy a non-null event and require a live destination loop through submission. */
+/* Both posts copy a non-null event and require a live destination loop through
+ * submission. Neither invokes the posted callback inline. The loop owner can
+ * dispatch the copy before a foreign poster returns. */
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev);
 /* Cleanup roots accepted here are drained before the worker publishes Quiesced. */
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev);

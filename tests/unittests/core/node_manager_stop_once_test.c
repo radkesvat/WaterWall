@@ -29,10 +29,9 @@ static const ww_lifecycle_context_t kShutdownContext = {
     .close_policy = kWwLifecycleCloseGraceful,
 };
 
-
-static void workerPostCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerPostCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard worker;
+    discard worker_arg;
     discard arg1;
     discard arg2;
     discard arg3;
@@ -85,9 +84,9 @@ static void tunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
     {
         phase_order_failed = true;
     }
-    sendWorkerMessageWithCleanup(wid, (WorkerMessageCallback) workerPostCallback, workerPostCleanup, NULL, NULL, NULL);
-    require(! sendWorkerMessageTimedWithCleanup(
-                wid, (WorkerMessageCallback) workerPostCallback, workerPostCleanup, 10U, NULL, NULL, NULL),
+    sendWorkerMessageWithCleanup(wid, workerPostCallback, workerPostCleanup, NULL, NULL, NULL);
+    require(sendWorkerMessageTimedWithCleanup(wid, workerPostCallback, workerPostCleanup, 10U, NULL, NULL, NULL) ==
+                kWorkerMessageSubmitRejectedCleanupRan,
             "worker drain admitted timed work after message admission closed");
     ++worker_stop_calls;
 }

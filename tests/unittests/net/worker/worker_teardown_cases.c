@@ -1,6 +1,5 @@
-/* Admission/teardown races, foreign final line release and cancellation after detach. These cases permanently close
- * worker slots; only the driver chooses their lifecycle phase. CTest: waterwall.worker_context_helpers_unit; see the
- * driver for ordering and CLI. */
+/* First wake, admission/teardown races, foreign final line release and cancellation after detach.
+ * The teardown cases permanently close worker slots. See the waterwall.worker_context_helpers_unit driver for order. */
 #include "worker_fixture.h"
 
 #include "fixtures/managed_lines.h"
@@ -16,9 +15,10 @@ typedef struct worker_message_race_s
     wid_t            target_wid;
     race_post_kind_e kind;
 } worker_message_race_t;
-static void raceCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void raceCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    worker_message_race_t *race = arg1;
+    worker_t              *worker = worker_arg;
+    worker_message_race_t *race   = arg1;
     discard                arg2;
     discard                arg3;
     require(worker->wid == race->target_wid, "raced message ran on the wrong worker");
@@ -41,14 +41,13 @@ static WTHREAD_ROUTINE(racePosterRoutine)
 
     if (race->kind == kRacePostNormal)
     {
-        sendWorkerMessageForceQueueBestEffort(race->target_wid, (WorkerMessageCallback) raceCallback, race, NULL, NULL);
+        sendWorkerMessageForceQueueBestEffort(race->target_wid, raceCallback, race, NULL, NULL);
         accepted = false; /* The legacy fire-and-forget form has no result. */
     }
     else if (race->kind == kRacePostRetainOnRefusal)
     {
         accepted = sendWorkerMessageForceQueueRetainOnRefusal(
-                       race->target_wid, (WorkerMessageCallback) raceCallback, raceCleanup, race, NULL, NULL) ==
-                   kWorkerMessageSubmitAccepted;
+                       race->target_wid, raceCallback, raceCleanup, race, NULL, NULL) == kWorkerMessageSubmitAccepted;
         if (! accepted)
         {
             atomicAddExplicit(&race->returned, 1, memory_order_relaxed);
@@ -56,15 +55,14 @@ static WTHREAD_ROUTINE(racePosterRoutine)
     }
     else if (race->kind == kRacePostTimed)
     {
-        accepted = sendWorkerMessageTimedWithCleanup(
-                       race->target_wid, (WorkerMessageCallback) raceCallback, raceCleanup, 25U, race, NULL, NULL) ==
-                   kWorkerMessageSubmitAccepted;
+        accepted =
+            sendWorkerMessageTimedWithCleanup(race->target_wid, raceCallback, raceCleanup, 25U, race, NULL, NULL) ==
+            kWorkerMessageSubmitAccepted;
     }
     else
     {
         accepted = sendWorkerMessageForceQueueWithCleanup(
-                       race->target_wid, (WorkerMessageCallback) raceCallback, raceCleanup, race, NULL, NULL) ==
-                   kWorkerMessageSubmitAccepted;
+                       race->target_wid, raceCallback, raceCleanup, race, NULL, NULL) == kWorkerMessageSubmitAccepted;
     }
 
     atomicStoreExplicit(&race->accepted, accepted, memory_order_release);
@@ -109,11 +107,11 @@ static void clearRaceSeam(void)
     atomicStoreExplicit(&g_enqueue_seam_release, true, memory_order_release);
 }
 
-static void waitForEnqueueSeamHits(int expected, const char *message)
+static void waitForRaceCount(atomic_int *counter, int expected, const char *message)
 {
     for (uint32_t attempt = 0; attempt < 5000U; ++attempt)
     {
-        if (atomicLoadExplicit(&g_enqueue_seam_hits, memory_order_acquire) >= expected)
+        if (atomicLoadExplicit(counter, memory_order_acquire) >= expected)
         {
             return;
         }
@@ -180,8 +178,7 @@ void runEnqueueWinsRace(wid_t wid, race_post_kind_e kind)
     atomic_init(&blocker.nested_runs, 0);
     atomic_init(&blocker.nested_cleanups, 0);
     blocker.run_nested_after_close = true;
-    require(sendWorkerMessageForceQueueWithCleanup(
-                wid, (WorkerMessageCallback) workerLoopBlockerCallback, NULL, &blocker, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(wid, workerLoopBlockerCallback, NULL, &blocker, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to install the enqueue-wins loop blocker");
     waitForAtomicBool(&blocker.entered, "target loop did not enter the enqueue-wins blocker");
@@ -192,7 +189,7 @@ void runEnqueueWinsRace(wid_t wid, race_post_kind_e kind)
     wthread_t teardown;
     require(threadCreate(&poster, racePosterRoutine, &race) == kWThreadErrorNone,
             "failed to start enqueue-wins poster");
-    waitForAtomicBool(&g_enqueue_seam_reached, "poster did not reach the pre-queue-lock seam");
+    waitForAtomicBool(&g_enqueue_seam_reached, "poster did not reach the locked enqueue seam");
     require(threadCreate(&teardown, raceTeardownRoutine, &race) == kWThreadErrorNone,
             "failed to start enqueue-wins teardown");
     atomicStoreExplicit(&g_enqueue_seam_release, true, memory_order_release);
@@ -223,6 +220,42 @@ void runEnqueueWinsRace(wid_t wid, race_post_kind_e kind)
 }
 
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
+static WTHREAD_ROUTINE(releaseFirstWakePoster)
+{
+    worker_t *worker = userdata;
+    // No other worker is dispatching yet. Only the drain can register as
+    // a waiter on worker 0's hybrid mutex while the poster holds it.
+    waitForRaceCount(&worker->control_mutex.nwait, 1, "first wake did not wait for the locked producer");
+    atomicStoreExplicit(&g_enqueue_seam_release, true, memory_order_release);
+    return 0;
+}
+
+void testFirstWakeBeforeAppend(void)
+{
+    // Worker 0 is idle and only this thread steps it. The producer holds
+    // control_mutex after publishing the first wake and before inserting the message.
+    worker_message_race_t race;
+    initializeRace(&race, 0, kRacePostWithCleanup);
+    configureRaceSeam(0, kWorkerMessageEnqueueBeforeEnqueue);
+
+    wthread_t poster;
+    require(threadCreate(&poster, racePosterRoutine, &race) == kWThreadErrorNone, "failed to start first-wake poster");
+    waitForAtomicBool(&g_enqueue_seam_reached, "first-wake poster did not reach the locked enqueue seam");
+
+    // One loop step must deliver the message even if all later posts fail.
+    atomicStoreExplicit(&g_fail_wakeup_post, true, memory_order_release);
+    wthread_t observer;
+    require(threadCreate(&observer, releaseFirstWakePoster, getWorker(0)) == kWThreadErrorNone,
+            "failed to start first-wake observer");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "first-wake dispatch failed");
+    require(threadJoin(observer) == 0 && threadJoin(poster) == 0, "failed to join first-wake threads");
+    atomicStoreExplicit(&g_fail_wakeup_post, false, memory_order_release);
+    clearRaceSeam();
+    require(atomicLoadRelaxed(&race.accepted) && atomicLoadRelaxed(&race.delivered) == 1 &&
+                atomicLoadRelaxed(&race.cleaned) == 0,
+            "the first wake did not deliver exactly one accepted message");
+}
+
 void testWakeupFailurePreservesBothOwnershipContracts(void)
 {
     worker_message_race_t race;
@@ -451,7 +484,7 @@ static void exerciseForeignFinalLineReleaseDuringDetach(void)
             "failed to create plain line-refusal poster");
     require(threadCreate(&unregistered_thread, lineRefusalPosterRoutine, &lwip) == kWThreadErrorNone,
             "failed to create out-of-range line-refusal poster");
-    waitForEnqueueSeamHits(2, "line-refusal posters did not both retain their lines before detach");
+    waitForRaceCount(&g_enqueue_seam_hits, 2, "line-refusal posters did not both retain their lines before detach");
 
     require(atomicLoadU32Relaxed(&plain_line->allocation_refs) == 2 &&
                 atomicLoadU32Relaxed(&unregistered_line->allocation_refs) == 2,
@@ -483,7 +516,7 @@ static void exerciseForeignFinalLineReleaseDuringDetach(void)
     masterpoolDestroy(master);
 }
 
-static void teardownAdmissionCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void teardownAdmissionCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     teardown_admission_probe_t *probe = arg1;
     discard                     worker;
@@ -516,10 +549,9 @@ static void teardownOuterCleanup(void *arg1, void *arg2, void *arg3, worker_mess
 
     /* TLS still names worker 0 here, but the admission transition has already
      * closed. Neither the inline nor timed form may resurrect work. */
-    sendWorkerMessageWithCleanup(
-        0, (WorkerMessageCallback) teardownAdmissionCallback, teardownAdmissionCleanup, probe, NULL, NULL);
+    sendWorkerMessageWithCleanup(0, teardownAdmissionCallback, teardownAdmissionCleanup, probe, NULL, NULL);
     require(! sendWorkerMessageTimedWithCleanup(
-                0, (WorkerMessageCallback) teardownAdmissionCallback, teardownAdmissionCleanup, 10U, probe, NULL, NULL),
+                0, teardownAdmissionCallback, teardownAdmissionCleanup, 10U, probe, NULL, NULL),
             "timed work was admitted from detached-queue cleanup");
 }
 
@@ -530,9 +562,9 @@ void testTeardownCleanupCannotReadmitMessages(void)
     void *late_owner_return   = workerMessagePoolAcquire(sizeof(worker_msg_t));
     void *late_foreign_return = workerMessagePoolAcquire(sizeof(worker_msg_t));
 
-    require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) teardownAdmissionCallback, teardownOuterCleanup, &probe, NULL, NULL),
-            "failed to queue teardown admission probe");
+    require(
+        sendWorkerMessageForceQueueWithCleanup(0, teardownAdmissionCallback, teardownOuterCleanup, &probe, NULL, NULL),
+        "failed to queue teardown admission probe");
 
     exerciseForeignFinalLineReleaseDuringDetach();
 
@@ -553,10 +585,9 @@ void testTeardownCleanupCannotReadmitMessages(void)
     require(atomicLoadRelaxed(&probe.cleanups) == 2,
             "inline/timed teardown refusals did not clean their payloads exactly once");
 
-    sendWorkerMessageWithCleanup(
-        0, (WorkerMessageCallback) teardownAdmissionCallback, teardownAdmissionCleanup, &probe, NULL, NULL);
+    sendWorkerMessageWithCleanup(0, teardownAdmissionCallback, teardownAdmissionCleanup, &probe, NULL, NULL);
     require(! sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) teardownAdmissionCallback, teardownAdmissionCleanup, &probe, NULL, NULL),
+                0, teardownAdmissionCallback, teardownAdmissionCleanup, &probe, NULL, NULL),
             "queued work was admitted after worker detachment");
     require(atomicLoadRelaxed(&probe.callbacks) == 0, "a post-detach callback ran");
     require(atomicLoadRelaxed(&probe.cleanups) == 4,

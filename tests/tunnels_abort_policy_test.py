@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 179
+EXPECTED_TOTAL_ABORTS = 178
 
 
 # ---------------------------------------------------------------------------
@@ -296,8 +296,6 @@ MANIFEST = [
      "runtime reference invariant: device reader session underflow"),
     ("ww/devices/device_writer_channel.c", "deviceWriterChannelClose", 1, "LOGF",
      "runtime ownership invariant: device writer channel generation close"),
-    ("ww/instance/worker_messages.c", "sendWorkerMessageForceQueueTransactional", 1, "LOGF",
-     "runtime queue invariant: transactional worker-message rollback identity"),
     ("ww/instance/worker_messages.c", "runTimedTask", 1, "LOGF",
      "runtime queue invariant: timed worker-message owner detachment"),
     ("ww/managers/signal_manager.c", "windowsHandlerGateLeave", 1, "printError",

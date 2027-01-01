@@ -1326,7 +1326,7 @@ static void testQuiescenceSettlement(void)
     shutdownTestGlobalState();
 }
 
-static void testTeardownSettlement(void)
+static void testTeardownSettlement(bool delayed_buffer)
 {
     line_task_test_env_t env;
     lineTaskEnvSetup(&env);
@@ -1342,12 +1342,26 @@ static void testTeardownSettlement(void)
     require(lineScheduleTask(line, probeTask, probe_tunnel, probeCancellation) == kLineTaskSubmitAcceptedAsync,
             "teardown task was not admitted");
 
+    const size_t              timer_records = masterpoolGetCheckedOut(GSTATE.masterpool_timers);
     tracked_buffer_lifetime_t buffered_lifetime;
     sbuf_t *buffered_buf = createTrackedPooledBuffer(buffered_line, &buffered_probe, &buffered_lifetime);
-    require(
-        lineScheduleTaskWithBuf(buffered_line, probeTaskWithBuf, buffered_tunnel, buffered_buf, probeCancellation) ==
-            kLineTaskSubmitAcceptedAsync,
-        "buffered teardown task was not admitted");
+    if (delayed_buffer)
+    {
+        require(lineScheduleDelayedTaskWithBuf(
+                    buffered_line, probeTaskWithBuf, 60000, buffered_tunnel, buffered_buf, probeCancellation) ==
+                    kLineTaskSubmitTimerArmed,
+                "buffered teardown timer was not armed");
+        require(wloopNTimers(getWorkerLoop(0)) == env.timer_count_baseline + 1 &&
+                    masterpoolGetCheckedOut(GSTATE.masterpool_timers) == timer_records + 1,
+                "buffered teardown task did not install a pooled timer");
+    }
+    else
+    {
+        require(lineScheduleTaskWithBuf(
+                    buffered_line, probeTaskWithBuf, buffered_tunnel, buffered_buf, probeCancellation) ==
+                    kLineTaskSubmitAcceptedAsync,
+                "buffered teardown task was not admitted");
+    }
 
     worker_t               *worker = getWorker(0);
     wloop_t                *loop   = NULL;
@@ -1359,6 +1373,14 @@ static void testTeardownSettlement(void)
         &probe, kLineTaskCancelTeardown, "detached queue teardown did not report precise cancellation");
     requireCancelDisposition(
         &buffered_probe, kLineTaskCancelTeardown, "buffered detached queue teardown reported imprecise cancellation");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1 &&
+                atomicLoadU32Relaxed(&buffered_line->allocation_refs) == 1,
+            "detached queue teardown retained a scheduler line reference");
+    // Loop destruction would also reclaim any timer missed by detached cleanup.
+    require(wloopNTimers(loop) == env.timer_count_baseline &&
+                masterpoolGetCheckedOut(GSTATE.masterpool_timers) == timer_records,
+            "detached queue teardown retained a timer");
+    requirePoolBaseline(&env, "teardown cancellation leaked a scheduling record");
     require(atomicLoadRelaxed(&buffered_probe.buffer_was_live_during_cancel),
             "detached queue teardown released the buffer before notification");
     require(atomicLoadRelaxed(&buffered_probe.buffer_releases) == 1,
@@ -1375,8 +1397,6 @@ static void testTeardownSettlement(void)
     worker->loop          = loop;
     worker->message_queue = queue;
     mutexUnlock(&worker->control_mutex);
-
-    requirePoolBaseline(&env, "teardown cancellation leaked a scheduling record");
 
     lineReleaseUnregistered(line);
     lineReleaseUnregistered(buffered_line);
@@ -1476,7 +1496,8 @@ int main(void)
     lineTaskEnvTeardown(&env);
 
     testQuiescenceSettlement();
-    testTeardownSettlement();
+    testTeardownSettlement(false);
+    testTeardownSettlement(true);
     testTimerInstallAdmissionBoundary();
     testPendingTimerLoopDestruction();
 

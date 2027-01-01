@@ -92,7 +92,7 @@ static void captureReaderDetach(capture_worker_reader_t *lane)
     }
 }
 
-static void captureReaderMessage(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void captureReaderMessage(void *worker_arg, void *arg1, void *arg2, void *arg3);
 static void captureReaderCancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard                  arg3;
@@ -113,12 +113,9 @@ static bool captureReaderSchedule(capture_worker_reader_t *lane, bool required)
     if (atomicExchangeExplicit(&lane->scheduled, true, memory_order_acq_rel))
         return true;
     atomicIncExplicit(&lane->generation->references, memory_order_relaxed);
-    return sendWorkerMessageForceQueueWithCleanup(lane->wid,
-                                                  (WorkerMessageCallback) captureReaderMessage,
-                                                  captureReaderCancel,
-                                                  lane,
-                                                  required ? lane : NULL,
-                                                  NULL) == kWorkerMessageSubmitAccepted;
+    return sendWorkerMessageForceQueueWithCleanup(
+               lane->wid, captureReaderMessage, captureReaderCancel, lane, required ? lane : NULL, NULL) ==
+           kWorkerMessageSubmitAccepted;
 }
 
 void captureReaderCapacityReady(void *context)
@@ -721,10 +718,11 @@ static void captureReaderRun(capture_worker_reader_t *lane, worker_t *worker)
     }
 }
 
-static void captureReaderMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void captureReaderMessage(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     discard                      arg2;
     discard                      arg3;
+    worker_t                    *worker     = worker_arg;
     capture_worker_reader_t     *lane       = arg1;
     capture_reader_generation_t *generation = lane->generation;
     atomicStoreExplicit(&lane->scheduled, false, memory_order_release);

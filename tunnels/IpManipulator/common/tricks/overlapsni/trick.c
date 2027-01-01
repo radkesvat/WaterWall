@@ -333,7 +333,7 @@ static void overlapsnitrickReleaseTimedOutHold(tunnel_t *t, const ipmanipulator_
     }
 }
 
-static void overlapsnitrickRunHoldTimeout(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void overlapsnitrickRunHoldTimeout(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
 
@@ -377,22 +377,11 @@ static void overlapsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipm
     // Refusal invokes cleanup synchronously, including the owner release.
     lineRef(l);
 #ifdef IPMANIPULATOR_OVERLAP_TEST_HOOKS
-    discard ipmanipulatorOverlapTestScheduleTimed(lineGetWID(l),
-                                                  (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
-                                                  overlapsnitrickCleanupHoldTimeout,
-                                                  delay_ms,
-                                                  t,
-                                                  l,
-                                                  context);
+    discard ipmanipulatorOverlapTestScheduleTimed(
+        lineGetWID(l), overlapsnitrickRunHoldTimeout, overlapsnitrickCleanupHoldTimeout, delay_ms, t, l, context);
 #else
-    const worker_message_submit_result_e result =
-        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                          (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
-                                          overlapsnitrickCleanupHoldTimeout,
-                                          delay_ms,
-                                          t,
-                                          l,
-                                          context);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        lineGetWID(l), overlapsnitrickRunHoldTimeout, overlapsnitrickCleanupHoldTimeout, delay_ms, t, l, context);
     discard result;
 #endif
 }

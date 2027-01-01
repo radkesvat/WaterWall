@@ -94,9 +94,10 @@ typedef struct worker_s
      * `loop` and `message_queue` are published and detached together.
      * control_mutex is the sole synchronization domain for their lifetime,
      * worker-message admission, ordinary/timed queue mutation, and the
-     * worker-message wake state. Foreign posters hold it from the final
-     * admission decision through wake publication. Once
-     * workerMessagesCloseAdmissionAndDetach() releases it, the detached
+     * worker-message wake state. Producers hold it while checking admission,
+     * posting the first wake if needed and appending the message. The drain
+     * takes the same lock before reading the queue.
+     * Once workerMessagesCloseAdmissionAndDetach() releases it, the detached
      * queue has exclusive shutdown-owner access and no later poster may touch
      * either detached pointer. Posting order is control_mutex, then the
      * loop's custom_events_mutex.

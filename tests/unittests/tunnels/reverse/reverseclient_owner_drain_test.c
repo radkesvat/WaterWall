@@ -1753,10 +1753,11 @@ static void startupFinish(tunnel_t *next, line_t *line)
     ++fixture->startup_finishes[wid];
 }
 
-static void drainStartupWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void drainStartupWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     discard                  arg2;
     discard                  arg3;
+    worker_t                *worker  = worker_arg;
     reverseclient_fixture_t *fixture = arg1;
     require(workerRequestQuiesceWithContext(worker, wwLifecycleStartupRollback()),
             "second worker could not request its own stop");
@@ -1801,8 +1802,7 @@ static void testMultiworkerStartup(void)
             "startup did not create its first pair on worker 0");
     waitForFlag(&fixture.startup_ready[1], "startup did not create its first pair on worker 1");
 
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) drainStartupWorker, NULL, &fixture, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(1, drainStartupWorker, NULL, &fixture, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "could not schedule the second owner's startup drain");
     waitForFlag(&fixture.other_worker_drained, "second worker did not drain its pair");

@@ -1,4 +1,4 @@
-/* Profile queue construction, first-wake rollback, immediate/timed messages, local-batch FIFO/fairness and
+/* Profile queue construction, first-wake admission, immediate/timed messages, local-batch FIFO/fairness and
  * fork-isolated quiescence/cancellation. CTest: waterwall.worker_context_helpers_unit; see the driver for ordering and
  * CLI. */
 #include "fixtures/managed_lines.h"
@@ -68,10 +68,11 @@ static void batchCustom(wevent_t *event)
     ++probe->customs;
 }
 
-static void batchMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void batchMessage(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    tunnel_t         *owner = arg1;
-    batch_boundary_t *probe = tunnelGetState(owner);
+    worker_t         *worker = worker_arg;
+    tunnel_t         *owner  = arg1;
+    batch_boundary_t *probe  = tunnelGetState(owner);
     discard           arg2;
     discard           arg3;
     require(worker == getWorker(0) && wloopCurrentThreadInNormalCallback(worker->loop) &&
@@ -118,8 +119,8 @@ void testWorkerMessageTunnelBoundary(void)
     wloop_deferred_t independent = {0};
     require(wloopDefer(loop, &independent, batchNextRoot, probe), "separate root after wake");
     for (unsigned i = 0; i < kWorkerMessageDrainBatchSize + 2; ++i)
-        require(sendWorkerMessageForceQueueWithCleanup(
-                    0, (WorkerMessageCallback) batchMessage, NULL, owner, NULL, NULL) == kWorkerMessageSubmitAccepted,
+        require(sendWorkerMessageForceQueueWithCleanup(0, batchMessage, NULL, owner, NULL, NULL) ==
+                    kWorkerMessageSubmitAccepted,
                 "enqueue batch message");
     for (unsigned i = 0; i < kBoundaryRawCount; ++i)
     {
@@ -179,29 +180,22 @@ void testWorkerMessageInitialCapacity(void)
     GSTATE.ram_profile = saved_profile;
 }
 
-// ---------------------------------------------------------------------------
-// Checked accessors
-// ---------------------------------------------------------------------------
-
-// Worker messages
-// ---------------------------------------------------------------------------
-
 typedef struct message_probe_s
 {
     atomic_int ran;
     atomic_int cleaned;
-    wid_t      observed_wid;
 } message_probe_t;
 
 static message_probe_t g_probe;
 
-static void probeCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void probeCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard arg1;
-    discard arg2;
-    discard arg3;
+    worker_t *worker = worker_arg;
+    discard   arg1;
+    discard   arg2;
+    discard   arg3;
 
-    g_probe.observed_wid = worker->wid;
+    require(currentThreadOwnsWorker(worker->wid), "message ran outside its receiving worker");
     atomicAddExplicit(&g_probe.ran, 1, memory_order_relaxed);
 }
 
@@ -219,62 +213,62 @@ static void probeReset(void)
 {
     atomicStoreRelaxed(&g_probe.ran, 0);
     atomicStoreRelaxed(&g_probe.cleaned, 0);
-    g_probe.observed_wid = kInvalidWID;
+}
+
+static int probeRuns(void)
+{
+    return (int) atomicLoadExplicit(&g_probe.ran, memory_order_relaxed);
+}
+
+static int probeCleanups(void)
+{
+    return (int) atomicLoadExplicit(&g_probe.cleaned, memory_order_relaxed);
 }
 
 void testTransactionalEnqueueFailureStages(void)
 {
-    const worker_message_enqueue_test_failure_e failures[] = {
-        kWorkerMessageEnqueueFailWakeupPost,
-    };
-
-    for (uint32_t i = 0; i < ARRAY_SIZE(failures); ++i)
-    {
-        probeReset();
-        workerMessagesEnqueueTestSetFailure(failures[i]);
-        require(! sendWorkerMessageForceQueueWithCleanup(
-                    1, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL),
-                "transactional worker enqueue fault was reported as accepted");
-        require(atomicLoadRelaxed(&g_probe.ran) == 0, "transactional worker enqueue fault ran its callback early");
-        require(atomicLoadRelaxed(&g_probe.cleaned) == 1,
-                "transactional worker enqueue fault did not clean ownership exactly once");
-
-        probeReset();
-        workerMessagesEnqueueTestSetFailure(failures[i]);
-        require(sendWorkerMessageForceQueueRetainOnRefusal(
-                    1, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL) ==
-                    kWorkerMessageSubmitRejectedCallerRetains,
-                "retain-on-refusal worker enqueue fault was reported as accepted");
-        require(atomicLoadRelaxed(&g_probe.ran) == 0, "retain-on-refusal worker enqueue fault ran its callback early");
-        require(atomicLoadRelaxed(&g_probe.cleaned) == 0,
-                "retain-on-refusal worker enqueue fault took caller-owned arguments");
-    }
-
-    /* The value-record queue has no stable allocation identity. Exercise two
-     * indistinguishable payloads around a failed first wake and assert public
-     * settlement, rather than peeking into the deque's private storage. */
-    /* testOwningWorkerOutsideCallbackQueues() intentionally left one worker-0
-     * record pending. Drain it before this exact-settlement fixture resets its
-     * shared probe counters. */
-    discard wloopProcessEvents(getWorkerLoop(0), 0);
     probeReset();
     workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
-    require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(1, probeCallback, probeCleanup, NULL, NULL, NULL) ==
                 kWorkerMessageSubmitRejectedCleanupRan,
-            "first identical value record was not refused after its wake failed");
-    require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL) ==
+            "first wake failure did not report synchronous cleanup");
+    require(probeRuns() == 0 && probeCleanups() == 1, "failed first wake did not clean up exactly once");
+
+    probeReset();
+    workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
+    require(sendWorkerMessageForceQueueRetainOnRefusal(1, probeCallback, probeCleanup, NULL, NULL, NULL) ==
+                kWorkerMessageSubmitRejectedCallerRetains,
+            "first wake failure did not return ownership to the caller");
+    require(probeRuns() == 0 && probeCleanups() == 0, "failed first wake took caller-owned arguments");
+
+    // Worker 0 only drains when stepped here. The second post shares the first wake,
+    // leaving the injected failure for the next submission to an idle queue.
+    require(sendWorkerMessageForceQueueWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
-            "second identical value record was not accepted after first-wake rollback");
-    discard wloopProcessEvents(getWorkerLoop(0), 0);
-    require(atomicLoadRelaxed(&g_probe.ran) == 1,
-            "first-wake rollback did not deliver exactly one later identical value record");
-    require(atomicLoadRelaxed(&g_probe.cleaned) == 1,
-            "first-wake rollback did not clean exactly its refused identical value record");
+            "failed to queue the first message");
+    workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
+    require(sendWorkerMessageForceQueueWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "a second message needed another wake before the first drain");
+    require(probeRuns() == 0 && probeCleanups() == 0, "queued messages settled before the first drain");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && probeRuns() == 2 && probeCleanups() == 0,
+            "one wake did not deliver both queued messages");
+
+    // Repeat the exact refused value. It must settle once for each submission.
+    require(sendWorkerMessageForceQueueWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL) ==
+                kWorkerMessageSubmitRejectedCleanupRan,
+            "the next first wake missed its injected failure");
+    require(probeRuns() == 2 && probeCleanups() == 1, "the refused message did not settle synchronously");
+    require(sendWorkerMessageForceQueueWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "an identical message was refused after a failed first wake");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && probeRuns() == 3 && probeCleanups() == 1,
+            "the refused and accepted copies did not settle exactly once each");
 }
-static void messagePoolTransferCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+
+static void messagePoolTransferCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t       *worker = worker_arg;
     discard         arg3;
     generic_pool_t *pool = worker->message_pool;
     require(currentThreadOwnsWorker(1) && pool != NULL, "message record reached the wrong cache owner");
@@ -293,8 +287,7 @@ void testWorkerMessagePoolCrossWorkerReturn(void)
     const uint32_t source_len = getWorker(0)->message_pool->len;
     atomic_bool    complete;
     atomic_init(&complete, false);
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) messagePoolTransferCallback, NULL, record, &complete, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(1, messagePoolTransferCallback, NULL, record, &complete, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to queue a pooled record to another worker");
     waitForAtomicBool(&complete, "cross-worker message record did not settle");
@@ -307,19 +300,18 @@ static void testTimedDispatchRequestFinishesTurn(void)
     probeReset();
     const uint32_t timers_before = getWorkerLoop(0)->ntimers;
     atomicStoreExplicit(&g_quiesce_during_timed_dispatch, true, memory_order_release);
-    require(sendWorkerMessageTimedWithCleanup(
-                0, (WorkerMessageCallback) probeCallback, probeCleanup, 1U, NULL, NULL, NULL) ==
+    require(sendWorkerMessageTimedWithCleanup(0, probeCallback, probeCleanup, 1U, NULL, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to arm the timed dispatch quiescence fixture");
 
     wwSleepMS(2);
-    for (uint32_t attempt = 0; attempt < 100U && atomicLoadRelaxed(&g_probe.ran) == 0; ++attempt)
+    for (uint32_t attempt = 0; attempt < 100U && probeRuns() == 0; ++attempt)
     {
         discard wloopProcessEvents(getWorkerLoop(0), 0);
     }
 
-    require(atomicLoadRelaxed(&g_probe.ran) == 1, "stop request interrupted the admitted timed task");
-    require(atomicLoadRelaxed(&g_probe.cleaned) == 0, "completed timed task also ran cancellation cleanup");
+    require(probeRuns() == 1, "stop request interrupted the admitted timed task");
+    require(probeCleanups() == 0, "completed timed task also ran cancellation cleanup");
     require(getWorkerLoop(0)->ntimers == timers_before, "final-turn timed task retained its one-shot timer");
     discard wloopProcessEvents(getWorkerLoop(0), 0);
     require(wloopIsQuiescing(getWorkerLoop(0)), "next owner checkpoint did not observe the timed-task stop request");
@@ -369,9 +361,10 @@ static void workerMessageBatchRecord(worker_message_batch_probe_t *probe, worker
     probe->order[probe->count++] = (uint8_t) event;
 }
 
-static void workerMessageBatchBlocker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerMessageBatchBlocker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    worker_message_batch_probe_t *probe = arg1;
+    worker_t                     *worker = worker_arg;
+    worker_message_batch_probe_t *probe  = arg1;
     discard                       arg2;
     discard                       arg3;
 
@@ -384,10 +377,11 @@ static void workerMessageBatchBlocker(worker_t *worker, void *arg1, void *arg2, 
     }
 }
 
-static void workerMessageBatchCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerMessageBatchCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    worker_message_batch_probe_t      *probe = arg1;
-    const worker_message_batch_event_e event = (worker_message_batch_event_e) (uintptr_t) arg2;
+    worker_t                          *worker = worker_arg;
+    worker_message_batch_probe_t      *probe  = arg1;
+    const worker_message_batch_event_e event  = (worker_message_batch_event_e) (uintptr_t) arg2;
     discard                            arg3;
 
     require(worker->wid == 1, "worker-message batch callback ran on the wrong worker");
@@ -395,7 +389,7 @@ static void workerMessageBatchCallback(worker_t *worker, void *arg1, void *arg2,
     if (event == kWorkerMessageBatchA)
     {
         require(sendWorkerMessageForceQueueWithCleanup(worker->wid,
-                                                       (WorkerMessageCallback) workerMessageBatchCallback,
+                                                       workerMessageBatchCallback,
                                                        NULL,
                                                        probe,
                                                        (void *) (uintptr_t) kWorkerMessageBatchC,
@@ -435,25 +429,18 @@ void testWorkerMessageBatchOrderingAndFairness(void)
     atomic_init(&probe.blocker_entered, false);
     atomic_init(&probe.complete, false);
 
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) workerMessageBatchBlocker, NULL, &probe, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(1, workerMessageBatchBlocker, NULL, &probe, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to install the worker-message batch blocker");
     waitForAtomicBool(&probe.blocker_entered, "worker-message batch blocker did not start");
 
-    require(sendWorkerMessageForceQueueWithCleanup(1,
-                                                   (WorkerMessageCallback) workerMessageBatchCallback,
-                                                   NULL,
-                                                   &probe,
-                                                   (void *) (uintptr_t) kWorkerMessageBatchA,
-                                                   NULL) == kWorkerMessageSubmitAccepted,
+    require(sendWorkerMessageForceQueueWithCleanup(
+                1, workerMessageBatchCallback, NULL, &probe, (void *) (uintptr_t) kWorkerMessageBatchA, NULL) ==
+                kWorkerMessageSubmitAccepted,
             "failed to queue worker-message batch A");
-    require(sendWorkerMessageForceQueueWithCleanup(1,
-                                                   (WorkerMessageCallback) workerMessageBatchCallback,
-                                                   NULL,
-                                                   &probe,
-                                                   (void *) (uintptr_t) kWorkerMessageBatchB,
-                                                   NULL) == kWorkerMessageSubmitAccepted,
+    require(sendWorkerMessageForceQueueWithCleanup(
+                1, workerMessageBatchCallback, NULL, &probe, (void *) (uintptr_t) kWorkerMessageBatchB, NULL) ==
+                kWorkerMessageSubmitAccepted,
             "failed to queue worker-message batch B");
 
     wevent_t unrelated;
@@ -492,8 +479,9 @@ typedef struct worker_message_full_batch_probe_s
     uint32_t    total;
 } worker_message_full_batch_probe_t;
 
-static void workerMessageFullBatchBarrier(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerMessageFullBatchBarrier(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t    *worker   = worker_arg;
     atomic_bool *complete = arg1;
     discard      arg2;
     discard      arg3;
@@ -506,8 +494,7 @@ static void workerMessageWaitForTargetDrain(void)
 {
     atomic_bool complete;
     atomic_init(&complete, false);
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) workerMessageFullBatchBarrier, NULL, &complete, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(1, workerMessageFullBatchBarrier, NULL, &complete, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to queue the worker-message full-batch barrier");
     waitForAtomicBool(&complete, "worker-message full-batch barrier did not run");
@@ -525,8 +512,9 @@ static void workerMessageFullBatchBlocker(wevent_t *event)
     }
 }
 
-static void workerMessageFullBatchCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerMessageFullBatchCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                          *worker   = worker_arg;
     worker_message_full_batch_probe_t *probe    = arg1;
     const uint32_t                     sequence = (uint32_t) (uintptr_t) arg2;
     discard                            arg3;
@@ -573,12 +561,9 @@ static void workerMessageFullBatchPrepare(worker_message_full_batch_probe_t *pro
 
     for (uint32_t sequence = 0; sequence < probe->total; ++sequence)
     {
-        require(sendWorkerMessageForceQueueWithCleanup(1,
-                                                       (WorkerMessageCallback) workerMessageFullBatchCallback,
-                                                       NULL,
-                                                       probe,
-                                                       (void *) (uintptr_t) sequence,
-                                                       NULL) == kWorkerMessageSubmitAccepted,
+        require(sendWorkerMessageForceQueueWithCleanup(
+                    1, workerMessageFullBatchCallback, NULL, probe, (void *) (uintptr_t) sequence, NULL) ==
+                    kWorkerMessageSubmitAccepted,
                 "failed to queue a worker-message full-batch record");
     }
 }
@@ -639,7 +624,7 @@ void testWorkerMessageHardSuccessorWakeFallback(void)
 #endif
 
 #if defined(HAS_UNIX_FORK)
-typedef struct checkpoint_refusal_probe_s
+typedef struct foreign_message_probe_s
 {
     worker_message_submit_result_e result;
     worker_message_cancel_reason_e reason;
@@ -647,70 +632,58 @@ typedef struct checkpoint_refusal_probe_s
     unsigned int                   cleanups;
     bool                           timed;
     bool                           retain;
-} checkpoint_refusal_probe_t;
+    bool                           fail_wake;
+} foreign_message_probe_t;
 
-static void checkpointRefusalCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void foreignMessageCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    checkpoint_refusal_probe_t *probe = arg1;
-    discard                     worker;
-    discard                     arg2;
-    discard                     arg3;
+    worker_t                *worker = worker_arg;
+    foreign_message_probe_t *probe  = arg1;
+    discard                  arg2;
+    discard                  arg3;
+
+    require(worker->wid == 0 && currentThreadOwnsWorker(0), "foreign message ran on the wrong worker");
     ++probe->callbacks;
 }
 
-static void checkpointRefusalCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+static void foreignMessageCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
-    checkpoint_refusal_probe_t *probe = arg1;
-    discard                     arg2;
-    discard                     arg3;
+    foreign_message_probe_t *probe = arg1;
+    discard                  arg2;
+    discard                  arg3;
     probe->reason = reason;
     ++probe->cleanups;
 }
 
-static WTHREAD_ROUTINE(checkpointRefusalPoster)
+static WTHREAD_ROUTINE(foreignMessagePoster)
 {
-    checkpoint_refusal_probe_t *probes = userdata;
-    require(getWID() == kInvalidWID, "checkpoint poster inherited an owner-worker identity");
-    for (size_t i = 0; i < 4; ++i)
+    foreign_message_probe_t *probe = userdata;
+    require(getWID() == kInvalidWID, "foreign poster inherited an event-worker identity");
+    if (probe->fail_wake)
+        workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
+    if (probe->timed)
     {
-        checkpoint_refusal_probe_t *probe = &probes[i];
-        if (probe->timed)
-        {
-            probe->result =
-                probe->retain ? sendWorkerMessageTimedRetainOnRefusal(0,
-                                                                      (WorkerMessageCallback) checkpointRefusalCallback,
-                                                                      checkpointRefusalCleanup,
-                                                                      60000,
-                                                                      probe,
-                                                                      NULL,
-                                                                      NULL)
-                              : sendWorkerMessageTimedWithCleanup(0,
-                                                                  (WorkerMessageCallback) checkpointRefusalCallback,
-                                                                  checkpointRefusalCleanup,
-                                                                  60000,
-                                                                  probe,
-                                                                  NULL,
-                                                                  NULL);
-        }
-        else
-        {
-            probe->result =
-                probe->retain
-                    ? sendWorkerMessageForceQueueRetainOnRefusal(0,
-                                                                 (WorkerMessageCallback) checkpointRefusalCallback,
-                                                                 checkpointRefusalCleanup,
-                                                                 probe,
-                                                                 NULL,
-                                                                 NULL)
-                    : sendWorkerMessageForceQueueWithCleanup(0,
-                                                             (WorkerMessageCallback) checkpointRefusalCallback,
-                                                             checkpointRefusalCleanup,
-                                                             probe,
-                                                             NULL,
-                                                             NULL);
-        }
+        probe->result = probe->retain ? sendWorkerMessageTimedRetainOnRefusal(
+                                            0, foreignMessageCallback, foreignMessageCleanup, 60000, probe, NULL, NULL)
+                                      : sendWorkerMessageTimedWithCleanup(
+                                            0, foreignMessageCallback, foreignMessageCleanup, 60000, probe, NULL, NULL);
+    }
+    else
+    {
+        probe->result = probe->retain ? sendWorkerMessageForceQueueRetainOnRefusal(
+                                            0, foreignMessageCallback, foreignMessageCleanup, probe, NULL, NULL)
+                                      : sendWorkerMessageForceQueueWithCleanup(
+                                            0, foreignMessageCallback, foreignMessageCleanup, probe, NULL, NULL);
     }
     return 0;
+}
+
+// Worker 0 stays on this thread. Join the poster before inspecting its result or running the loop.
+static void postFromForeignThread(foreign_message_probe_t *probe)
+{
+    wthread_t poster;
+    require(threadCreate(&poster, foreignMessagePoster, probe) == kWThreadErrorNone, "failed to create foreign poster");
+    require(threadJoin(poster) == 0, "failed to join foreign poster");
 }
 
 static void testCheckpointClosesMessageAdmission(void)
@@ -729,19 +702,16 @@ static void testCheckpointClosesMessageAdmission(void)
     require(workerGetLifecycle(worker) == kWorkerLifecycleQuiesceRequested,
             "checkpoint fixture advanced past the message-admission boundary");
 
-    checkpoint_refusal_probe_t probes[4] = {
+    foreign_message_probe_t probes[] = {
         {.timed = false, .retain = false},
         {.timed = false, .retain = true},
         {.timed = true, .retain = false},
         {.timed = true, .retain = true},
     };
-    wthread_t poster;
-    require(threadCreate(&poster, checkpointRefusalPoster, probes) == kWThreadErrorNone,
-            "failed to create the foreign checkpoint poster");
-    require(threadJoin(poster) == 0, "failed to join the foreign checkpoint poster");
     for (size_t i = 0; i < ARRAY_SIZE(probes); ++i)
     {
-        const checkpoint_refusal_probe_t *probe = &probes[i];
+        foreign_message_probe_t *probe = &probes[i];
+        postFromForeignThread(probe);
         require(probe->callbacks == 0, "a message ran after the owner checkpoint");
         require(probe->result == (probe->retain ? kWorkerMessageSubmitRejectedCallerRetains
                                                 : kWorkerMessageSubmitRejectedCleanupRan),
@@ -784,7 +754,7 @@ typedef struct local_batch_cleanup_probe_s
     bool         cleanup_saw_normal_authority;
 } local_batch_cleanup_probe_t;
 
-static void localBatchNestedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void localBatchNestedCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     local_batch_cleanup_probe_t *probe = arg1;
     discard                      worker;
@@ -803,7 +773,7 @@ static void localBatchNestedCleanup(void *arg1, void *arg2, void *arg3, worker_m
     ++probe->nested_cleanups;
 }
 
-static void localBatchFinalCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void localBatchFinalCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     local_batch_cleanup_probe_t *probe = arg1;
     discard                      worker;
@@ -812,7 +782,7 @@ static void localBatchFinalCallback(worker_t *worker, void *arg1, void *arg2, vo
     ++probe->final_batch_runs;
 }
 
-static void localBatchPendingCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void localBatchPendingCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg1;
@@ -830,17 +800,14 @@ static void localBatchPendingCleanup(void *arg1, void *arg2, void *arg3, worker_
     require(reason == kWorkerMessageCancelQuiesced, "pending final-turn work used the wrong cancellation reason");
     ++probe->pending_cleanups;
     probe->cleanup_saw_normal_authority |= wloopCurrentThreadInNormalCallback(probe->worker->loop);
-    sendWorkerMessageWithCleanup(probe->worker->wid,
-                                 (WorkerMessageCallback) localBatchNestedCallback,
-                                 localBatchNestedCleanup,
-                                 probe,
-                                 NULL,
-                                 NULL);
+    sendWorkerMessageWithCleanup(
+        probe->worker->wid, localBatchNestedCallback, localBatchNestedCleanup, probe, NULL, NULL);
 }
 
-static void localBatchStopper(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void localBatchStopper(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    local_batch_cleanup_probe_t *probe = arg1;
+    worker_t                    *worker = worker_arg;
+    local_batch_cleanup_probe_t *probe  = arg1;
     discard                      arg2;
     discard                      arg3;
 
@@ -848,20 +815,13 @@ static void localBatchStopper(worker_t *worker, void *arg1, void *arg2, void *ar
     require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
             "final-batch stopper could not request worker quiescence");
     require(! wloopIsQuiescing(worker->loop), "stop request closed the currently admitted turn");
-    require(sendWorkerMessageForceQueueWithCleanup(worker->wid,
-                                                   (WorkerMessageCallback) localBatchPendingCallback,
-                                                   localBatchPendingCleanup,
-                                                   probe,
-                                                   NULL,
-                                                   NULL) == kWorkerMessageSubmitAccepted,
+    require(sendWorkerMessageForceQueueWithCleanup(
+                worker->wid, localBatchPendingCallback, localBatchPendingCleanup, probe, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
             "final turn refused a queued submission after requesting stop");
-    require(sendWorkerMessageTimedWithCleanup(worker->wid,
-                                              (WorkerMessageCallback) localBatchPendingCallback,
-                                              localBatchPendingCleanup,
-                                              60000U,
-                                              probe,
-                                              NULL,
-                                              NULL) == kWorkerMessageSubmitAccepted,
+    require(sendWorkerMessageTimedWithCleanup(
+                worker->wid, localBatchPendingCallback, localBatchPendingCleanup, 60000U, probe, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
             "final turn refused a timed submission after requesting stop");
 }
 
@@ -869,11 +829,10 @@ static void testFinalBatchAndPendingCleanup(void)
 {
     local_batch_cleanup_probe_t probe = {.worker = getWorker(0)};
 
-    require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) localBatchStopper, NULL, &probe, NULL, NULL) == kWorkerMessageSubmitAccepted,
+    require(sendWorkerMessageForceQueueWithCleanup(0, localBatchStopper, NULL, &probe, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
             "failed to queue the final-batch stopper");
-    require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) localBatchFinalCallback, NULL, &probe, NULL, NULL) ==
+    require(sendWorkerMessageForceQueueWithCleanup(0, localBatchFinalCallback, NULL, &probe, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "failed to queue the final-batch continuation");
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
@@ -928,8 +887,9 @@ typedef struct local_batch_position_probe_s
     unsigned int cleanups;
 } local_batch_position_probe_t;
 
-static void localBatchPositionCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void localBatchPositionCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                     *worker   = worker_arg;
     local_batch_position_probe_t *probe    = arg1;
     const uint32_t                position = (uint32_t) (uintptr_t) arg2;
     discard                       arg3;
@@ -963,7 +923,7 @@ static void testLocalBatchQuiescencePosition(uint32_t stopper_position)
     for (uint32_t position = 0; position < kLocalBatchPositionRecords; ++position)
     {
         require(sendWorkerMessageForceQueueWithCleanup(0,
-                                                       (WorkerMessageCallback) localBatchPositionCallback,
+                                                       localBatchPositionCallback,
                                                        localBatchPositionCleanup,
                                                        &probe,
                                                        (void *) (uintptr_t) position,
@@ -1009,13 +969,14 @@ typedef enum pending_cleanup_kind_e
 typedef struct pending_cleanup_reentry_probe_s
 {
     worker_t    *worker;
+    uint32_t     timers_before;
     unsigned int primary_cleanups;
     unsigned int nested_callbacks;
     unsigned int nested_cleanups;
     bool         cleanup_saw_normal_authority;
 } pending_cleanup_reentry_probe_t;
 
-static void pendingCleanupNestedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void pendingCleanupNestedCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     pending_cleanup_reentry_probe_t *probe = arg1;
     discard                          worker;
@@ -1035,7 +996,7 @@ static void pendingCleanupNestedCleanup(void *arg1, void *arg2, void *arg3, work
     ++probe->nested_cleanups;
 }
 
-static void pendingCleanupUnexpectedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void pendingCleanupUnexpectedCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg1;
@@ -1051,35 +1012,29 @@ static void pendingCleanupReentry(void *arg1, void *arg2, void *arg3, worker_mes
     discard                          arg3;
 
     require(reason == kWorkerMessageCancelQuiesced, "pending cleanup fixture used the wrong cancellation reason");
+    require(wloopNTimers(probe->worker->loop) == probe->timers_before,
+            "pending cleanup ran before its timer was disarmed");
     ++probe->primary_cleanups;
     probe->cleanup_saw_normal_authority = wloopCurrentThreadInNormalCallback(probe->worker->loop);
-    sendWorkerMessageWithCleanup(probe->worker->wid,
-                                 (WorkerMessageCallback) pendingCleanupNestedCallback,
-                                 pendingCleanupNestedCleanup,
-                                 probe,
-                                 NULL,
-                                 NULL);
+    sendWorkerMessageWithCleanup(
+        probe->worker->wid, pendingCleanupNestedCallback, pendingCleanupNestedCleanup, probe, NULL, NULL);
 }
 
 static void testPendingCleanupReentry(pending_cleanup_kind_e kind)
 {
-    pending_cleanup_reentry_probe_t      probe = {.worker = getWorker(0)};
+    pending_cleanup_reentry_probe_t probe = {
+        .worker        = getWorker(0),
+        .timers_before = wloopNTimers(getWorkerLoop(0)),
+    };
     const worker_message_submit_result_e result =
         kind == kPendingCleanupTimed
-            ? sendWorkerMessageTimedWithCleanup(0,
-                                                (WorkerMessageCallback) pendingCleanupUnexpectedCallback,
-                                                pendingCleanupReentry,
-                                                60000,
-                                                &probe,
-                                                NULL,
-                                                NULL)
-            : sendWorkerMessageForceQueueWithCleanup(0,
-                                                     (WorkerMessageCallback) pendingCleanupUnexpectedCallback,
-                                                     pendingCleanupReentry,
-                                                     &probe,
-                                                     NULL,
-                                                     NULL);
+            ? sendWorkerMessageTimedWithCleanup(
+                  0, pendingCleanupUnexpectedCallback, pendingCleanupReentry, 60000, &probe, NULL, NULL)
+            : sendWorkerMessageForceQueueWithCleanup(
+                  0, pendingCleanupUnexpectedCallback, pendingCleanupReentry, &probe, NULL, NULL);
     require(result == kWorkerMessageSubmitAccepted, "pending cleanup fixture was not accepted");
+    require(wloopNTimers(probe.worker->loop) == probe.timers_before + (kind == kPendingCleanupTimed),
+            "pending cleanup fixture has the wrong number of timers");
 
     workerMessagesCloseAdmission(probe.worker);
     workerMessagesCleanupPending(probe.worker);
@@ -1110,81 +1065,54 @@ void testPendingCleanupReentryInIsolatedProcess(void)
     }
 }
 
-typedef struct foreign_delayed_probe_s
-{
-    atomic_int callbacks;
-    atomic_int cleanups;
-    atomic_int cancellation_reason;
-    atomic_int submit_result;
-} foreign_delayed_probe_t;
-
-static void foreignDelayedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
-{
-    foreign_delayed_probe_t *probe = arg1;
-    discard                  arg2;
-    discard                  arg3;
-
-    require(worker->wid == 0, "foreign delayed callback ran on the wrong worker");
-    atomicAddExplicit(&probe->callbacks, 1, memory_order_relaxed);
-}
-
-static void foreignDelayedCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
-{
-    foreign_delayed_probe_t *probe = arg1;
-    discard                  arg2;
-    discard                  arg3;
-
-    atomicStoreExplicit(&probe->cancellation_reason, (int) reason, memory_order_release);
-    atomicAddExplicit(&probe->cleanups, 1, memory_order_relaxed);
-}
-
-static WTHREAD_ROUTINE(foreignDelayedPoster)
-{
-    foreign_delayed_probe_t *probe = userdata;
-    require(getWID() == kInvalidWID, "foreign delayed poster inherited an event-worker identity");
-    atomicStoreExplicit(
-        &probe->submit_result,
-        (int) sendWorkerMessageTimedWithCleanup(
-            0, (WorkerMessageCallback) foreignDelayedCallback, foreignDelayedCleanup, 60000, probe, NULL, NULL),
-        memory_order_release);
-    return 0;
-}
-
 static void testForeignDelayedCancellation(bool arm_timer_first)
 {
-    foreign_delayed_probe_t probe;
-    memoryZero(&probe, sizeof(probe));
-    atomic_init(&probe.callbacks, 0);
-    atomic_init(&probe.cleanups, 0);
-    atomic_init(&probe.cancellation_reason, -1);
-    atomic_init(&probe.submit_result, -1);
+    worker_t      *worker         = getWorker(0);
+    wloop_t       *loop           = worker->loop;
+    const uint32_t timers_before  = wloopNTimers(loop);
+    const size_t   records_before = masterpoolGetCheckedOut(GSTATE.masterpool_messages);
 
-    worker_t      *worker        = getWorker(0);
-    wloop_t       *loop          = worker->loop;
-    const uint32_t timers_before = loop->ntimers;
-    wthread_t      poster;
-    require(threadCreate(&poster, foreignDelayedPoster, &probe) == kWThreadErrorNone,
-            "failed to create foreign delayed poster");
-    require(threadJoin(poster) == 0, "failed to join foreign delayed poster");
-    require(atomicLoadExplicit(&probe.submit_result, memory_order_acquire) == kWorkerMessageSubmitAccepted,
-            "foreign delayed setup wrapper was not accepted");
+    // Both refusals release the private record. Only the cleanup form takes the payload.
+    foreign_message_probe_t retained = {.timed = true, .retain = true, .fail_wake = true};
+    postFromForeignThread(&retained);
+    require(retained.result == kWorkerMessageSubmitRejectedCallerRetains && ! retained.callbacks && ! retained.cleanups,
+            "refused delayed setup took caller ownership");
+    foreign_message_probe_t refused = {.timed = true, .fail_wake = true};
+    postFromForeignThread(&refused);
+    require(refused.result == kWorkerMessageSubmitRejectedCleanupRan && ! refused.callbacks && refused.cleanups == 1 &&
+                refused.reason == kWorkerMessageCancelEnqueueFailure,
+            "refused delayed setup did not report and settle the failed first wake");
+    require(masterpoolGetCheckedOut(GSTATE.masterpool_messages) == records_before,
+            "refused delayed setup retained its message record");
 
+    // Once accepted, both policies owe one cancellation, even before the owner arms the timer.
+    foreign_message_probe_t accepted[] = {{.timed = true}, {.timed = true, .retain = true}};
+    for (size_t i = 0; i < ARRAY_SIZE(accepted); ++i)
+    {
+        postFromForeignThread(&accepted[i]);
+        require(accepted[i].result == kWorkerMessageSubmitAccepted && ! accepted[i].callbacks && ! accepted[i].cleanups,
+                "foreign delayed setup did not transfer ownership to the queue");
+    }
+    require(wloopNTimers(loop) == timers_before, "foreign poster installed a timer before owner dispatch");
     if (arm_timer_first)
     {
-        for (uint32_t attempt = 0; attempt < 5000U && loop->ntimers == timers_before; ++attempt)
-        {
-            discard wloopProcessEvents(loop, 0);
-            wwSleepMS(1);
-        }
-        require(loop->ntimers > timers_before, "foreign delayed setup wrapper did not arm its timer");
+        require(wloopProcessEvents(loop, 0) >= 0 && wloopNTimers(loop) == timers_before + ARRAY_SIZE(accepted),
+                "owner did not arm both accepted timers");
     }
 
     workerMessagesCloseAdmission(worker);
     workerMessagesCleanupPending(worker);
-    require(atomicLoadRelaxed(&probe.callbacks) == 0, "canceled foreign delayed task ran its callback");
-    require(atomicLoadRelaxed(&probe.cleanups) == 1, "canceled foreign delayed task did not clean exactly once");
-    require(atomicLoadExplicit(&probe.cancellation_reason, memory_order_acquire) == kWorkerMessageCancelQuiesced,
-            "foreign delayed cancellation used the wrong reason");
+    require(! retained.callbacks && ! retained.cleanups && ! refused.callbacks && refused.cleanups == 1,
+            "refused delayed setup survived in the queue");
+    for (size_t i = 0; i < ARRAY_SIZE(accepted); ++i)
+    {
+        const foreign_message_probe_t *probe = &accepted[i];
+        require(probe->callbacks == 0 && probe->cleanups == 1 && probe->reason == kWorkerMessageCancelQuiesced,
+                "foreign delayed message did not cancel exactly once at quiescence");
+    }
+    require(wloopNTimers(loop) == timers_before, "foreign delayed cancellation left an armed timer");
+    require(masterpoolGetCheckedOut(GSTATE.masterpool_messages) == records_before,
+            "foreign delayed cancellation retained a message record");
 }
 
 void testForeignDelayedCancellationInIsolatedProcess(void)
@@ -1214,9 +1142,10 @@ typedef struct delayed_pattern_probe_s
     atomic_int quiesced_cleanups;
 } delayed_pattern_probe_t;
 
-static void delayedPatternCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void delayedPatternCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    delayed_pattern_probe_t *probe = arg1;
+    worker_t                *worker = worker_arg;
+    delayed_pattern_probe_t *probe  = arg1;
     discard                  arg2;
     discard                  arg3;
 
@@ -1280,14 +1209,11 @@ static void testDelayedPatternCompletionAndCancellation(void)
 
     for (uint32_t index = 0; index < kPatternRecords; ++index)
     {
-        require(sendWorkerMessageTimedWithCleanup(0,
-                                                  (WorkerMessageCallback) delayedPatternCallback,
-                                                  delayedPatternCleanup,
-                                                  delayedPatternDeadline(index),
-                                                  &probe,
-                                                  NULL,
-                                                  NULL) == kWorkerMessageSubmitAccepted,
-                "failed to arm a delayed pattern record");
+        require(
+            sendWorkerMessageTimedWithCleanup(
+                0, delayedPatternCallback, delayedPatternCleanup, delayedPatternDeadline(index), &probe, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "failed to arm a delayed pattern record");
     }
     waitForDelayedPatternCallbacks(
         loop, &probe, kPatternRecords, "delayed equal/increasing/decreasing/mixed records did not all complete");
@@ -1296,13 +1222,9 @@ static void testDelayedPatternCompletionAndCancellation(void)
     for (uint32_t index = 0; index < kMixedImmediate + kMixedDelayed; ++index)
     {
         const uint32_t delay_ms = index < kMixedImmediate ? 1U : 60000U;
-        require(sendWorkerMessageTimedWithCleanup(0,
-                                                  (WorkerMessageCallback) delayedPatternCallback,
-                                                  delayedPatternCleanup,
-                                                  delay_ms,
-                                                  &probe,
-                                                  NULL,
-                                                  NULL) == kWorkerMessageSubmitAccepted,
+        require(sendWorkerMessageTimedWithCleanup(
+                    0, delayedPatternCallback, delayedPatternCleanup, delay_ms, &probe, NULL, NULL) ==
+                    kWorkerMessageSubmitAccepted,
                 "failed to arm a mixed completion/cancellation record");
     }
     waitForDelayedPatternCallbacks(loop,
@@ -1355,28 +1277,20 @@ void testAdmissionOpenIsOneWayAndChecked(void)
     require(! workerMessagesOpenAdmission(getWorker(0)), "duplicate message-admission open was accepted");
 }
 
-static int probeRuns(void)
-{
-    return (int) atomicLoadExplicit(&g_probe.ran, memory_order_relaxed);
-}
-
-static int probeCleanups(void)
-{
-    return (int) atomicLoadExplicit(&g_probe.cleaned, memory_order_relaxed);
-}
-
 void testOwningWorkerOutsideCallbackQueues(void)
 {
     probeReset();
-    sendWorkerMessageWithCleanup(0, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL);
+    sendWorkerMessageWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL);
     require(probeRuns() == 0, "same-worker message outside a callback executed inline");
     require(probeCleanups() == 0, "queued same-worker message ran cleanup before settlement");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && probeRuns() == 1 && probeCleanups() == 0,
+            "queued same-worker message did not run exactly once");
 }
 
 void testOtherWorkerQueues(void)
 {
     probeReset();
-    sendWorkerMessageWithCleanup(1, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL);
+    sendWorkerMessageWithCleanup(1, probeCallback, probeCleanup, NULL, NULL, NULL);
     require(probeRuns() == 0, "message aimed at worker 1 executed inline on worker 0");
     require(probeCleanups() == 0, "queued message ran its cleanup callback");
 }
@@ -1389,7 +1303,7 @@ static WTHREAD_ROUTINE(unregisteredPosterRoutine)
 
     // Same target as the inline case above: an unregistered caller must never
     // take the inline branch, even for worker 0.
-    sendWorkerMessageWithCleanup(0, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL);
+    sendWorkerMessageWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL);
     return 0;
 }
 
@@ -1411,7 +1325,7 @@ void testOutOfRangeCallerQueues(void)
     probeReset();
 
     testWorkerBindWID(getWorkersCount());
-    sendWorkerMessageWithCleanup(0, (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL);
+    sendWorkerMessageWithCleanup(0, probeCallback, probeCleanup, NULL, NULL, NULL);
     testWorkerBindWID(0);
 
     require(probeRuns() == 0, "out-of-range identity executed a worker message inline");
@@ -1427,21 +1341,19 @@ void testInvalidTargetsCleanUpExactlyOnce(void)
     for (size_t i = 0; i < ARRAY_SIZE(bad_targets); ++i)
     {
         probeReset();
-        require(! sendWorkerMessageForceQueueWithCleanup(
-                    bad_targets[i], (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL),
+        require(! sendWorkerMessageForceQueueWithCleanup(bad_targets[i], probeCallback, probeCleanup, NULL, NULL, NULL),
                 "posting to an undeliverable target reported success");
         require(probeRuns() == 0, "undeliverable target still ran the callback");
         require(probeCleanups() == 1, "undeliverable target did not run cleanup exactly once");
 
         probeReset();
-        sendWorkerMessageWithCleanup(
-            bad_targets[i], (WorkerMessageCallback) probeCallback, probeCleanup, NULL, NULL, NULL);
+        sendWorkerMessageWithCleanup(bad_targets[i], probeCallback, probeCleanup, NULL, NULL, NULL);
         require(probeRuns() == 0, "undeliverable target still ran the callback");
         require(probeCleanups() == 1, "undeliverable target did not run cleanup exactly once");
 
         probeReset();
-        const bool accepted = sendWorkerMessageTimedWithCleanup(
-            bad_targets[i], (WorkerMessageCallback) probeCallback, probeCleanup, 25, NULL, NULL, NULL);
+        const bool accepted =
+            sendWorkerMessageTimedWithCleanup(bad_targets[i], probeCallback, probeCleanup, 25, NULL, NULL, NULL);
         require(! accepted, "posting a timed message to an undeliverable target reported success");
         require(probeRuns() == 0, "undeliverable timed target still ran the callback");
         require(probeCleanups() == 1, "undeliverable timed target did not run cleanup exactly once");

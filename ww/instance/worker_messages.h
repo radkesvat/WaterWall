@@ -59,13 +59,13 @@ typedef enum
 typedef enum
 {
     kWorkerMessageEnqueueBeforeLifetimeLock = 0,
-    /* Runs with worker_t::control_mutex held after admission/lifetime
-     * validation and before the value record is appended. */
+    /* Runs with control_mutex held after securing the drain and before append. */
     kWorkerMessageEnqueueBeforeEnqueue
 } worker_message_enqueue_test_stage_e;
 
 void workerMessageEnqueueTestSeam(worker_t *worker, worker_message_enqueue_test_stage_e stage);
 void workerMessageTimedDispatchTestSeam(worker_t *worker);
+/* Inject a failure on this producer's next attempt to post a first wake. */
 void workerMessagesEnqueueTestSetFailure(worker_message_enqueue_test_failure_e failure);
 /* Request quiescence immediately before the next timed install attempt,
  * after the worker-message precheck has passed. The owner turn can finish. */

@@ -16,7 +16,7 @@ enum
     kWorkerMessageInitialQueueSlotsLarge = 2048,
 };
 
-/* Ordinary messages live by value in the target worker's deque. Delayed
+/* Ordinary messages live by value in the target worker's FIFO. Delayed
  * messages need a stable address because their timer stores it in userdata. */
 typedef struct queued_worker_msg_s
 {
@@ -28,9 +28,7 @@ typedef struct timed_worker_msg_s
 {
     queued_worker_msg_t task;
     wtimer_t           *timer;
-    /* Used only after the record has moved to a local cancellation list. */
-    wtimer_t        *detached_timer;
-    struct list_node timed_node;
+    struct list_node    timed_node;
 } timed_worker_msg_t;
 
 /* This union is the allocation geometry of GSTATE.masterpool_messages. Every
@@ -41,33 +39,34 @@ typedef union worker_message_pool_record_u {
     line_task_msg_t    line_task;
 } worker_message_pool_record_t;
 
-#define i_type worker_msg_deque_t
+#define i_type worker_msg_fifo_t
 #define i_key  queued_worker_msg_t
-#include "stc/deque.h"
+#define i_opt  c_no_clone
+#include "stc/queue.h"
 
 struct worker_message_queue_s
 {
-    worker_msg_deque_t queued;
-    struct list_head   timed;
+    worker_msg_fifo_t queued;
+    struct list_head  timed;
     /* Owner-local continuation used when the successor wake cannot be posted. */
     wloop_deferred_t drain_retry;
-    /* Protected by worker_t::control_mutex. True while a drain root is queued
-     * or executing; this is distinct from wloop_t::wakeup_pending. */
-    bool wakeup_pending;
+    /* A queued, running or deferred drain covers new posts even while the
+     * FIFO is empty. Protected by worker_t::control_mutex. */
+    bool drain_pending;
 };
 
 static void workerMessageReceived(wevent_t *ev);
 
 #ifdef WW_WORKER_MESSAGE_TEST_SEAM
-static worker_message_enqueue_test_failure_e g_worker_message_enqueue_failure;
-static atomic_bool                           g_worker_message_request_timer_install_quiesce;
+static thread_local worker_message_enqueue_test_failure_e g_worker_message_enqueue_failure;
+static atomic_bool                                        g_worker_message_request_timer_install_quiesce;
 
 size_t workerMessagesTestQueueCapacity(worker_t *worker)
 {
     assert(worker != NULL);
     mutexLock(&worker->control_mutex);
     assert(worker->message_queue != NULL);
-    const size_t capacity = (size_t) worker_msg_deque_t_capacity(&worker->message_queue->queued);
+    const size_t capacity = (size_t) worker_msg_fifo_t_capacity(&worker->message_queue->queued);
     mutexUnlock(&worker->control_mutex);
     return capacity;
 }
@@ -155,108 +154,66 @@ static void destroyWorkerMessage(master_pool_item_t *item)
     memoryFree(item);
 }
 
-static timed_worker_msg_t *getTimedWorkerMessage(WorkerMessageCallback cb, WorkerMessageCleanupCallback cleanup,
-                                                 void *arg1, void *arg2, void *arg3)
-{
-    timed_worker_msg_t *msg = workerMessagePoolAcquire(sizeof(*msg));
-    *msg                    = (timed_worker_msg_t) {
-                           .task =
-            {
-                                   .base    = {.callback = cb, .arg1 = arg1, .arg2 = arg2, .arg3 = arg3},
-                                   .cleanup = cleanup,
-            },
-    };
-    list_init(&msg->timed_node);
-    return msg;
-}
-
 typedef struct
 {
-    WorkerMessageCleanupCallback   cleanup;
-    void                          *arg1, *arg2, *arg3;
+    const queued_worker_msg_t     *msg;
     worker_message_cancel_reason_e reason;
 } worker_cancel_t;
 
 static void invokeCancellation(void *context)
 {
-    worker_cancel_t *cancel = context;
-    cancel->cleanup(cancel->arg1, cancel->arg2, cancel->arg3, cancel->reason);
+    const worker_cancel_t     *cancel = context;
+    const queued_worker_msg_t *msg    = cancel->msg;
+    msg->cleanup(msg->base.arg1, msg->base.arg2, msg->base.arg3, cancel->reason);
 }
 
-static void cancelMessage(WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2, void *arg3,
-                          worker_message_cancel_reason_e reason)
+static void cancelMessage(const queued_worker_msg_t *msg, worker_message_cancel_reason_e reason)
 {
-    if (cleanup == NULL)
+    if (msg->cleanup == NULL)
         return;
 
     /* Synchronous refusal can run on a different worker, with its own
      * stack and socket obligations. It cannot borrow the target's loop. */
-    worker_t *caller = tryGetCurrentWorker();
-    if (caller == NULL || caller->loop == NULL)
-    {
-        cleanup(arg1, arg2, arg3, reason);
-        return;
-    }
-    worker_cancel_t cancel = {cleanup, arg1, arg2, arg3, reason};
-    wloopInvokeControlCallback(caller->loop, invokeCancellation, &cancel);
+    worker_cancel_t cancel = {msg, reason};
+    worker_t       *caller = tryGetCurrentWorker();
+    if (caller != NULL && caller->loop != NULL)
+        wloopInvokeControlCallback(caller->loop, invokeCancellation, &cancel);
+    else
+        invokeCancellation(&cancel);
 }
 
-static void runQueuedWorkerMessageCleanup(queued_worker_msg_t *msg, worker_message_cancel_reason_e reason)
+static worker_message_submit_result_e refuseMessage(const queued_worker_msg_t *msg, bool retain_on_refusal,
+                                                    worker_message_cancel_reason_e reason)
 {
-    if (msg != NULL && msg->cleanup != NULL)
-    {
-        WorkerMessageCleanupCallback cleanup = msg->cleanup;
-        msg->cleanup                         = NULL;
-        cancelMessage(cleanup, msg->base.arg1, msg->base.arg2, msg->base.arg3, reason);
-    }
+    if (retain_on_refusal)
+        return kWorkerMessageSubmitRejectedCallerRetains;
+    cancelMessage(msg, reason);
+    return kWorkerMessageSubmitRejectedCleanupRan;
 }
 
-static void runTimedWorkerMessageCleanup(timed_worker_msg_t *msg, worker_message_cancel_reason_e reason)
+static void releaseTimedWorkerMessage(timed_worker_msg_t *msg)
 {
-    if (msg != NULL)
-    {
-        runQueuedWorkerMessageCleanup(&msg->task, reason);
-    }
-}
-
-static void reuseTimedWorkerMessage(timed_worker_msg_t *msg)
-{
-    if (msg != NULL)
-    {
-        assert(list_empty(&msg->timed_node));
-        assert(msg->detached_timer == NULL);
-        msg->task.cleanup = NULL;
-        msg->timer        = NULL;
-        workerMessagePoolRelease(msg);
-    }
+    assert(list_empty(&msg->timed_node));
+    assert(msg->timer == NULL);
+    workerMessagePoolRelease(msg);
 }
 
 static void cleanupTimedWorkerMessage(timed_worker_msg_t *msg, worker_message_cancel_reason_e reason)
 {
-    runTimedWorkerMessageCleanup(msg, reason);
-    reuseTimedWorkerMessage(msg);
+    const queued_worker_msg_t task = msg->task;
+    releaseTimedWorkerMessage(msg);
+    cancelMessage(&task, reason);
 }
 
 static void cleanupQueuedTimedWorkerMessage(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
-    discard arg1;
+    discard arg2;
     discard arg3;
-    cleanupTimedWorkerMessage((timed_worker_msg_t *) arg2, reason);
+    cleanupTimedWorkerMessage(arg1, reason);
 }
 
-static bool queuedWorkerMessagesEqual(const queued_worker_msg_t *lhs, const queued_worker_msg_t *rhs)
+static void workerTimedMessageUnlinkLocked(timed_worker_msg_t *msg)
 {
-    return lhs->base.callback == rhs->base.callback && lhs->base.arg1 == rhs->base.arg1 &&
-           lhs->base.arg2 == rhs->base.arg2 && lhs->base.arg3 == rhs->base.arg3 && lhs->cleanup == rhs->cleanup;
-}
-
-static void workerTimedMessageUnlinkLocked(worker_message_queue_t *queue, timed_worker_msg_t *msg)
-{
-    discard queue;
-    assert(queue != NULL);
-    assert(msg != NULL);
-    assert(msg->detached_timer == NULL);
-    assert(! list_empty(&msg->timed_node));
     if (UNLIKELY(list_empty(&msg->timed_node)))
     {
         LOGF("worker message timed record was not linked during settlement");
@@ -267,13 +224,9 @@ static void workerTimedMessageUnlinkLocked(worker_message_queue_t *queue, timed_
     msg->timer = NULL;
 }
 
-static bool workerMessagePostWakeup(worker_t *worker, wloop_t *loop)
+static bool workerMessagePostWakeup(wloop_t *loop)
 {
-    wevent_t ev;
-    memoryZero(&ev, sizeof(ev));
-    ev.loop = loop;
-    ev.cb   = workerMessageReceived;
-    discard worker;
+    wevent_t ev = {.cb = workerMessageReceived};
     return wloopPostEvent(loop, &ev);
 }
 
@@ -298,8 +251,10 @@ static void workerMessageDrainQueue(worker_t *worker)
 {
     assert(currentThreadOwnsWorker(worker->wid));
 
-    queued_worker_msg_t batch[kWorkerMessageDrainBatchSize];
-    size_t              batch_count = 0;
+    /* Every message captured in this turn will run. Only the FIFO suffix
+     * can still be canceled at the next shutdown checkpoint. */
+    worker_msg_t batch[kWorkerMessageDrainBatchSize];
+    size_t       batch_count = 0;
 
     mutexLock(&worker->control_mutex);
     worker_message_queue_t *queue = worker->message_queue;
@@ -309,24 +264,23 @@ static void workerMessageDrainQueue(worker_t *worker)
         mutexUnlock(&worker->control_mutex);
         return;
     }
-    while (batch_count < ARRAY_SIZE(batch) && ! worker_msg_deque_t_is_empty(&queue->queued))
+    while (batch_count < ARRAY_SIZE(batch) && ! worker_msg_fifo_t_is_empty(&queue->queued))
     {
-        batch[batch_count++] = worker_msg_deque_t_pull_front(&queue->queued);
+        batch[batch_count++] = worker_msg_fifo_t_pull(&queue->queued).base;
     }
     if (batch_count == 0)
     {
-        queue->wakeup_pending = false;
+        queue->drain_pending = false;
         mutexUnlock(&worker->control_mutex);
         return;
     }
-    /* Keep wakeup_pending set until this bounded snapshot finishes. New
+    /* Keep drain_pending set until this bounded snapshot finishes. New
      * submissions belong to a successor turn and cannot extend this batch. */
     mutexUnlock(&worker->control_mutex);
 
     for (size_t i = 0; i < batch_count; ++i)
     {
-        batch[i].base.callback(worker, batch[i].base.arg1, batch[i].base.arg2, batch[i].base.arg3);
-        batch[i].cleanup = NULL;
+        batch[i].callback(worker, batch[i].arg1, batch[i].arg2, batch[i].arg3);
     }
 
     mutexLock(&worker->control_mutex);
@@ -335,9 +289,9 @@ static void workerMessageDrainQueue(worker_t *worker)
         mutexUnlock(&worker->control_mutex);
         return;
     }
-    if (worker_msg_deque_t_is_empty(&queue->queued))
+    if (worker_msg_fifo_t_is_empty(&queue->queued))
     {
-        queue->wakeup_pending = false;
+        queue->drain_pending = false;
         mutexUnlock(&worker->control_mutex);
         return;
     }
@@ -345,7 +299,7 @@ static void workerMessageDrainQueue(worker_t *worker)
     /* The successor normally joins the loop's custom-event tail. A failed
      * wake uses an owner-local next-turn continuation, so accepted ownership
      * remains in the queue without preventing the next stop checkpoint. */
-    if (! workerMessagePostWakeup(worker, loop) &&
+    if (! workerMessagePostWakeup(loop) &&
         UNLIKELY(! wloopDefer(loop, &queue->drain_retry, workerMessageDrainRetry, worker)))
     {
         mutexUnlock(&worker->control_mutex);
@@ -382,31 +336,6 @@ static void workerMessageReceived(wevent_t *ev)
     workerMessageDrainQueue(getWorker(wid));
 }
 
-/**
- * @brief Rejects a message aimed at a WID that can never drain a queue.
- *
- * Reject unavailable worker IDs before getWorker() can assert. Registered
- * workers have a separate lifecycle admission check for queue/loop availability.
- * Posting is fallible and reachable from unregistered threads, so rejection runs
- * the caller's cleanup exactly once and reports failure instead of aborting.
- */
-static bool workerMessageRejectUndeliverable(wid_t wid, WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2,
-                                             void *arg3)
-{
-    if (LIKELY(workerWIDIsRegistered(wid)))
-    {
-        return false;
-    }
-
-    LOGE("worker message dropped: target WID %d is not an ordinary event worker (posted from worker %d, tid %llu)",
-         workerWIDForLog(wid),
-         workerWIDForLog(getWID()),
-         (unsigned long long) getTID());
-
-    cancelMessage(cleanup, arg1, arg2, arg3, kWorkerMessageCancelTargetUnavailable);
-    return true;
-}
-
 void workerMessagesInstallMasterPoolCallbacks(master_pool_t *pool)
 {
     masterpoolInstallCallBacks(pool, allocWorkerMessage, destroyWorkerMessage);
@@ -418,20 +347,13 @@ void workerMessagesInit(worker_t *worker)
     assert(worker->message_queue == NULL);
     workerMessagesCloseAdmissionLocked(worker);
 
-    worker_message_queue_t *queue = memoryAllocate(sizeof(*queue));
-    *queue = (worker_message_queue_t) {
-        .queued = worker_msg_deque_t_init(),
-    };
-    list_init(&queue->timed);
-
     const uint32_t initial_slots = RAM_PROFILE >= kRamProfileL1Memory ? kWorkerMessageInitialQueueSlotsLarge
                                                                       : kWorkerMessageInitialQueueSlotsSmall;
     /* STC rounds capacity + 1 up to a power of two and keeps one slot empty.
      * Reserve usable entries, independently of the callback drain batch size. */
-    const bool queued_ready = worker_msg_deque_t_reserve(&queue->queued, initial_slots - 1);
-    assert(queued_ready);
-    discard queued_ready;
-
+    worker_message_queue_t *queue = memoryAllocate(sizeof(*queue));
+    *queue = (worker_message_queue_t) {.queued = worker_msg_fifo_t_with_capacity(initial_slots - 1)};
+    list_init(&queue->timed);
     worker->message_queue = queue;
 }
 
@@ -485,35 +407,27 @@ void workerMessagesCloseAdmissionAndDetach(worker_t *worker, wloop_t **loop, wor
     mutexUnlock(&worker->control_mutex);
 }
 
-static void workerMessagesTakePending(worker_message_queue_t *queue, worker_msg_deque_t *queued,
-                                      struct list_head *timed)
+static void workerMessagesTakePending(worker_message_queue_t *queue, worker_msg_fifo_t *queued, struct list_head *timed)
 {
     assert(queue != NULL);
     assert(queued != NULL);
     assert(timed != NULL);
 
     workerMessageCancelDrainRetry(queue);
-    *queued = worker_msg_deque_t_move(&queue->queued);
+    *queued = worker_msg_fifo_t_move(&queue->queued);
     list_splice_init(&queue->timed, timed);
-    for (struct list_node *node = timed->next; node != timed; node = node->next)
-    {
-        timed_worker_msg_t *msg = container_of(node, timed_worker_msg_t, timed_node);
-        assert(msg->detached_timer == NULL);
-        msg->detached_timer = msg->timer;
-        msg->timer          = NULL;
-    }
-    queue->wakeup_pending = false;
+    queue->drain_pending = false;
 }
 
-static void workerMessagesCleanupCollections(worker_msg_deque_t *queued, struct list_head *timed,
+static void workerMessagesCleanupCollections(worker_msg_fifo_t *queued, struct list_head *timed,
                                              worker_message_cancel_reason_e reason)
 {
-    while (! worker_msg_deque_t_is_empty(queued))
+    while (! worker_msg_fifo_t_is_empty(queued))
     {
-        queued_worker_msg_t msg = worker_msg_deque_t_pull_front(queued);
-        runQueuedWorkerMessageCleanup(&msg, reason);
+        queued_worker_msg_t msg = worker_msg_fifo_t_pull(queued);
+        cancelMessage(&msg, reason);
     }
-    worker_msg_deque_t_drop(queued);
+    worker_msg_fifo_t_drop(queued);
 
     while (! list_empty(timed))
     {
@@ -521,13 +435,7 @@ static void workerMessagesCleanupCollections(worker_msg_deque_t *queued, struct 
         timed_worker_msg_t *msg  = container_of(node, timed_worker_msg_t, timed_node);
         list_del_init(node);
 
-        wtimer_t *timer     = msg->detached_timer;
-        msg->detached_timer = NULL;
-        if (timer != NULL)
-        {
-            weventSetUserData(timer, NULL);
-            wtimerDelete(timer);
-        }
+        wtimerDeleteAndClear(&msg->timer);
         cleanupTimedWorkerMessage(msg, reason);
     }
 }
@@ -541,8 +449,8 @@ void workerMessagesCleanupPendingDetached(worker_message_queue_t *queue, worker_
 
     /* The caller owns a detached queue exclusively: admission has closed and
      * no producer can still retain a pointer to this queue. */
-    worker_msg_deque_t queued = worker_msg_deque_t_init();
-    struct list_head   timed;
+    worker_msg_fifo_t queued = worker_msg_fifo_t_init();
+    struct list_head  timed;
     list_init(&timed);
     workerMessagesTakePending(queue, &queued, &timed);
     workerMessagesCleanupCollections(&queued, &timed, reason);
@@ -552,8 +460,8 @@ void workerMessagesCleanupPending(worker_t *worker)
 {
     assert(worker != NULL);
 
-    worker_msg_deque_t queued = worker_msg_deque_t_init();
-    struct list_head   timed;
+    worker_msg_fifo_t queued = worker_msg_fifo_t_init();
+    struct list_head  timed;
     list_init(&timed);
 
     mutexLock(&worker->control_mutex);
@@ -575,8 +483,7 @@ void workerMessagesDestroyDetached(worker_message_queue_t *queue)
     }
 
     workerMessagesCleanupPendingDetached(queue, kWorkerMessageCancelTeardown);
-    worker_msg_deque_t_drop(&queue->queued);
-    assert(list_empty(&queue->timed));
+    assert(worker_msg_fifo_t_is_empty(&queue->queued) && list_empty(&queue->timed));
     memoryFree(queue);
 }
 
@@ -601,13 +508,8 @@ void sendWorkerMessage(wid_t wid, WorkerMessageCallback cb, void *arg1, void *ar
 void sendWorkerMessageWithCleanup(wid_t wid, WorkerMessageCallback cb, WorkerMessageCleanupCallback cleanup, void *arg1,
                                   void *arg2, void *arg3)
 {
-    if (UNLIKELY(workerMessageRejectUndeliverable(wid, cleanup, arg1, arg2, arg3)))
-    {
-        return;
-    }
-
-    worker_t *worker = getWorker(wid);
-    if (currentThreadOwnsWorker(wid) && wloopCurrentThreadInNormalCallback(worker->loop))
+    worker_t *worker = tryGetCurrentWorker();
+    if (worker != NULL && worker->wid == wid && wloopCurrentThreadInNormalCallback(worker->loop))
     {
         cb(worker, arg1, arg2, arg3);
         return;
@@ -634,123 +536,62 @@ void sendWorkerMessageForceQueueBestEffortWithCleanup(wid_t wid, WorkerMessageCa
     discard result;
 }
 
-static worker_message_submit_result_e sendWorkerMessageForceQueueTransactional(wid_t wid, WorkerMessageCallback cb,
-                                                                               WorkerMessageCleanupCallback cleanup,
-                                                                               void *arg1, void *arg2, void *arg3,
-                                                                               bool retain_on_refusal)
+static bool workerMessageAdmissionOpenLocked(const worker_t *worker)
 {
-    WorkerMessageCleanupCallback refusal_cleanup = retain_on_refusal ? NULL : cleanup;
+    return atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed) && worker->loop != NULL &&
+           worker->message_queue != NULL;
+}
 
-    if (UNLIKELY(workerMessageRejectUndeliverable(wid, refusal_cleanup, arg1, arg2, arg3)))
-    {
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-    }
-
-    worker_t *worker = getWorker(wid);
-    if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed)))
-    {
-        cancelMessage(refusal_cleanup, arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-    }
-
-    queued_worker_msg_t msg = {
-        .base    = {.callback = cb, .arg1 = arg1, .arg2 = arg2, .arg3 = arg3},
-        .cleanup = cleanup,
-    };
-
-#ifdef WW_WORKER_MESSAGE_TEST_SEAM
-    workerMessageEnqueueTestSeam(worker, kWorkerMessageEnqueueBeforeLifetimeLock);
-#endif
-
-    /* control_mutex protects queue/loop lifetime, admission, mutation, and
-     * wake publication as one transaction. wloopPostEvent() takes
-     * custom_events_mutex inside this lifetime lock. */
-    mutexLock(&worker->control_mutex);
+static bool enqueueWorkerMessageLocked(worker_t *worker, const queued_worker_msg_t *msg)
+{
     worker_message_queue_t *queue = worker->message_queue;
-    wloop_t                *loop  = worker->loop;
-    if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed) || loop == NULL ||
-                 queue == NULL))
+    /* STC grows a full ring to the next power of two and keeps one empty slot.
+     * Bound the rounded storage before its signed count/byte arithmetic. */
+    const size_t maximum_entries = (size_t) PTRDIFF_MAX / (2U * sizeof(*msg));
+    if (UNLIKELY((size_t) worker_msg_fifo_t_size(&queue->queued) >= maximum_entries))
+        return false;
+
+    /* Post the first wake before committing ownership. The loop never calls
+     * the receiver inline, and a concurrent drain needs control_mutex before
+     * it can see the FIFO. With valid geometry the append cannot refuse. */
+    if (! queue->drain_pending)
     {
-        mutexUnlock(&worker->control_mutex);
-        if (! retain_on_refusal)
-        {
-            runQueuedWorkerMessageCleanup(&msg, kWorkerMessageCancelAdmissionClosed);
-        }
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
+        if (UNLIKELY(workerMessagesEnqueueTestRefuse(kWorkerMessageEnqueueFailWakeupPost) ||
+                     ! workerMessagePostWakeup(worker->loop)))
+            return false;
+        queue->drain_pending = true;
     }
 
 #ifdef WW_WORKER_MESSAGE_TEST_SEAM
     workerMessageEnqueueTestSeam(worker, kWorkerMessageEnqueueBeforeEnqueue);
 #endif
-
-    /* STC grows a full ring to the next power of two and keeps one empty slot.
-     * Bound the rounded storage before its signed count/byte arithmetic. */
-    const size_t maximum_entries = (size_t) PTRDIFF_MAX / (2U * sizeof(queued_worker_msg_t));
-    if (UNLIKELY((size_t) worker_msg_deque_t_size(&queue->queued) >= maximum_entries))
-    {
-        mutexUnlock(&worker->control_mutex);
-        if (! retain_on_refusal)
-        {
-            runQueuedWorkerMessageCleanup(&msg, kWorkerMessageCancelEnqueueFailure);
-        }
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-    }
-    queued_worker_msg_t *queued = worker_msg_deque_t_push_back(&queue->queued, msg);
+    queued_worker_msg_t *queued = worker_msg_fifo_t_push(&queue->queued, *msg);
     assert(queued != NULL);
     discard queued;
+    return true;
+}
 
-    if (queue->wakeup_pending)
-    {
-        mutexUnlock(&worker->control_mutex);
-        return kWorkerMessageSubmitAccepted;
-    }
-
-    queue->wakeup_pending = true;
-    if (LIKELY(! workerMessagesEnqueueTestRefuse(kWorkerMessageEnqueueFailWakeupPost) &&
-               workerMessagePostWakeup(worker, loop)))
-    {
-        mutexUnlock(&worker->control_mutex);
-        return kWorkerMessageSubmitAccepted;
-    }
-
-    queue->wakeup_pending               = false;
-    queued_worker_msg_t rolled_back_msg = worker_msg_deque_t_pull_back(&queue->queued);
-    if (UNLIKELY(! queuedWorkerMessagesEqual(&rolled_back_msg, &msg)))
-    {
-        LOGF("sendWorkerMessageForceQueueTransactional: queued message mismatch during refusal rollback");
-        abortProgramNow(1);
-    }
+static worker_message_submit_result_e enqueueWorkerMessage(worker_t *worker, const queued_worker_msg_t *msg,
+                                                           bool retain_on_refusal)
+{
+#ifdef WW_WORKER_MESSAGE_TEST_SEAM
+    workerMessageEnqueueTestSeam(worker, kWorkerMessageEnqueueBeforeLifetimeLock);
+#endif
+    mutexLock(&worker->control_mutex);
+    const bool open   = workerMessageAdmissionOpenLocked(worker);
+    const bool queued = open && enqueueWorkerMessageLocked(worker, msg);
     mutexUnlock(&worker->control_mutex);
 
-    if (! retain_on_refusal)
-    {
-        runQueuedWorkerMessageCleanup(&rolled_back_msg, kWorkerMessageCancelEnqueueFailure);
-    }
-    return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-}
-
-worker_message_submit_result_e sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback cb,
-                                                                      WorkerMessageCleanupCallback cleanup, void *arg1,
-                                                                      void *arg2, void *arg3)
-{
-    return sendWorkerMessageForceQueueTransactional(wid, cb, cleanup, arg1, arg2, arg3, false);
-}
-
-worker_message_submit_result_e sendWorkerMessageForceQueueRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
-                                                                          WorkerMessageCleanupCallback cleanup,
-                                                                          void *arg1, void *arg2, void *arg3)
-{
-    return sendWorkerMessageForceQueueTransactional(wid, cb, cleanup, arg1, arg2, arg3, true);
+    if (LIKELY(queued))
+        return kWorkerMessageSubmitAccepted;
+    return refuseMessage(
+        msg, retain_on_refusal, open ? kWorkerMessageCancelEnqueueFailure : kWorkerMessageCancelAdmissionClosed);
 }
 
 static void runTimedTask(wtimer_t *timer)
 {
     timed_worker_msg_t *timed_msg = weventGetUserdata(timer);
-    if (timed_msg == NULL)
-    {
-        wtimerDelete(timer);
-        return;
-    }
+    assert(timed_msg != NULL && timed_msg->timer == timer);
 
     wloop_t    *loop      = weventGetLoop(timer);
     const wid_t owner_wid = (wid_t) wloopGetWID(loop);
@@ -768,82 +609,114 @@ static void runTimedTask(wtimer_t *timer)
         LOGF("runTimedTask: worker message queue detached during deadline completion");
         abortProgramNow(1);
     }
-    workerTimedMessageUnlinkLocked(queue, timed_msg);
+    workerTimedMessageUnlinkLocked(timed_msg);
     mutexUnlock(&worker->control_mutex);
 
-    WorkerMessageCallback cb = timed_msg->task.base.callback;
-    cb(worker, timed_msg->task.base.arg1, timed_msg->task.base.arg2, timed_msg->task.base.arg3);
-
-    timed_msg->task.cleanup = NULL;
+    /* Dispatch already owns reclamation of this expired one-shot. Detach
+     * the pooled message before the callback can schedule another task. */
     weventSetUserData(timer, NULL);
-    wtimerDelete(timer);
-    reuseTimedWorkerMessage(timed_msg);
+    const worker_msg_t task = timed_msg->task.base;
+    releaseTimedWorkerMessage(timed_msg);
+    task.callback(worker, task.arg1, task.arg2, task.arg3);
 }
 
-static bool setupTimedTaskChecked(worker_t *worker, void *arg1, void *arg2, void *arg3, bool retain_on_refusal)
+static bool armTimedTask(worker_t *worker, timed_worker_msg_t *msg, uint32_t delay_ms)
 {
-    const uint32_t      delay_ms  = (uint32_t) (uintptr_t) arg1;
-    timed_worker_msg_t *timed_msg = (timed_worker_msg_t *) arg2;
-    discard             arg3;
-
-    /* Either called on the target worker or delivered as a worker message to
-     * it; both mean the timer is armed on its own loop's thread. */
     assert(currentThreadOwnsWorker(worker->wid));
+    assert(delay_ms > 0 && msg->timer == NULL && list_empty(&msg->timed_node));
 
+    /* Admission and installation share the lock with queue detachment. */
     mutexLock(&worker->control_mutex);
-    worker_message_queue_t *queue = worker->message_queue;
-    wloop_t                *loop  = worker->loop;
-    if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed) || loop == NULL ||
-                 queue == NULL))
+    if (workerMessageAdmissionOpenLocked(worker))
     {
-        mutexUnlock(&worker->control_mutex);
-        if (retain_on_refusal)
-        {
-            reuseTimedWorkerMessage(timed_msg);
-        }
-        else
-        {
-            cleanupTimedWorkerMessage(timed_msg, kWorkerMessageCancelAdmissionClosed);
-        }
-        return false;
-    }
-
 #ifdef WW_WORKER_MESSAGE_TEST_SEAM
-    if (workerMessagesTimerInstallTestShouldRequestQuiesce())
-    {
-        discard wloopRequestQuiesce(loop);
-    }
+        if (workerMessagesTimerInstallTestShouldRequestQuiesce())
+            discard wloopRequestQuiesce(worker->loop);
 #endif
-
-    wtimer_t *k_timer = wtimerAddDeadline(loop, runTimedTask, delay_ms);
-    if (UNLIKELY(k_timer == NULL))
-    {
-        /* Timer allocation is fail-fast; only admission closure can refuse
-         * this owner-worker call with an already validated positive delay. */
-        mutexUnlock(&worker->control_mutex);
-        if (retain_on_refusal)
-        {
-            reuseTimedWorkerMessage(timed_msg);
-        }
-        else
-        {
-            cleanupTimedWorkerMessage(timed_msg, kWorkerMessageCancelAdmissionClosed);
-        }
-        return false;
+        msg->timer = wtimerAddDeadline(worker->loop, runTimedTask, delay_ms);
     }
 
-    timed_msg->timer = k_timer;
-    weventSetUserData(k_timer, timed_msg);
-    assert(timed_msg->detached_timer == NULL);
-    assert(list_empty(&timed_msg->timed_node));
-    list_add_tail(&timed_msg->timed_node, &queue->timed);
+    const bool armed = msg->timer != NULL;
+    if (armed)
+    {
+        weventSetUserData(msg->timer, msg);
+        list_add_tail(&msg->timed_node, &worker->message_queue->timed);
+    }
     mutexUnlock(&worker->control_mutex);
-    return true;
+    return armed;
 }
 
 static void setupTimedTask(void *worker, void *arg1, void *arg2, void *arg3)
 {
-    discard setupTimedTaskChecked(worker, arg1, arg2, arg3, false);
+    timed_worker_msg_t *msg      = arg1;
+    const uint32_t      delay_ms = (uint32_t) (uintptr_t) arg2;
+    discard             arg3;
+
+    /* Once the foreign setup post succeeds, the worker owns cancellation
+     * even if the caller selected retention on refusal. */
+    if (! armTimedTask(worker, msg, delay_ms))
+        cleanupTimedWorkerMessage(msg, kWorkerMessageCancelAdmissionClosed);
+}
+
+static worker_message_submit_result_e submitWorkerMessage(wid_t wid, WorkerMessageCallback cb,
+                                                          WorkerMessageCleanupCallback cleanup, uint32_t delay_ms,
+                                                          void *arg1, void *arg2, void *arg3, bool retain_on_refusal)
+{
+    const queued_worker_msg_t task = {
+        .base    = {.callback = cb, .arg1 = arg1, .arg2 = arg2, .arg3 = arg3},
+        .cleanup = cleanup,
+    };
+    if (UNLIKELY(! workerWIDIsRegistered(wid)))
+    {
+        LOGE("worker message dropped: target WID %d is not an ordinary event worker (posted from worker %d, tid %llu)",
+             workerWIDForLog(wid),
+             workerWIDForLog(getWID()),
+             (unsigned long long) getTID());
+        return refuseMessage(&task, retain_on_refusal, kWorkerMessageCancelTargetUnavailable);
+    }
+
+    worker_t *worker = getWorker(wid);
+    if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed)))
+        return refuseMessage(&task, retain_on_refusal, kWorkerMessageCancelAdmissionClosed);
+
+    if (delay_ms == 0)
+        return enqueueWorkerMessage(worker, &task, retain_on_refusal);
+
+    timed_worker_msg_t *msg = workerMessagePoolAcquire(sizeof(*msg));
+    *msg                    = (timed_worker_msg_t) {.task = task};
+    list_init(&msg->timed_node);
+    if (currentThreadOwnsWorker(wid))
+    {
+        if (armTimedTask(worker, msg, delay_ms))
+            return kWorkerMessageSubmitAccepted;
+        releaseTimedWorkerMessage(msg);
+        return refuseMessage(&task, retain_on_refusal, kWorkerMessageCancelAdmissionClosed);
+    }
+
+    /* Only the owner arms the deadline. The FIFO carries a setup callback
+     * around the same stable record that will become the timer's userdata. */
+    const queued_worker_msg_t setup = {
+        .base    = {.callback = setupTimedTask, .arg1 = msg, .arg2 = (void *) (uintptr_t) delay_ms},
+        .cleanup = cleanupQueuedTimedWorkerMessage,
+    };
+    const worker_message_submit_result_e result = enqueueWorkerMessage(worker, &setup, retain_on_refusal);
+    if (result == kWorkerMessageSubmitRejectedCallerRetains)
+        releaseTimedWorkerMessage(msg);
+    return result;
+}
+
+worker_message_submit_result_e sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback cb,
+                                                                      WorkerMessageCleanupCallback cleanup, void *arg1,
+                                                                      void *arg2, void *arg3)
+{
+    return submitWorkerMessage(wid, cb, cleanup, 0, arg1, arg2, arg3, false);
+}
+
+worker_message_submit_result_e sendWorkerMessageForceQueueRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
+                                                                          WorkerMessageCleanupCallback cleanup,
+                                                                          void *arg1, void *arg2, void *arg3)
+{
+    return submitWorkerMessage(wid, cb, cleanup, 0, arg1, arg2, arg3, true);
 }
 
 void sendWorkerMessageTimed(wid_t wid, WorkerMessageCallback cb, uint32_t delay_ms, void *arg1, void *arg2, void *arg3)
@@ -853,68 +726,11 @@ void sendWorkerMessageTimed(wid_t wid, WorkerMessageCallback cb, uint32_t delay_
     discard result;
 }
 
-static worker_message_submit_result_e sendWorkerMessageTimedTransactional(wid_t wid, WorkerMessageCallback cb,
-                                                                          WorkerMessageCleanupCallback cleanup,
-                                                                          uint32_t delay_ms, void *arg1, void *arg2,
-                                                                          void *arg3, bool retain_on_refusal)
-{
-    // Zero delay can join a pending wake before the worker takes its snapshot.
-    if (delay_ms == 0)
-    {
-        return retain_on_refusal ? sendWorkerMessageForceQueueRetainOnRefusal(wid, cb, cleanup, arg1, arg2, arg3)
-                                 : sendWorkerMessageForceQueueWithCleanup(wid, cb, cleanup, arg1, arg2, arg3);
-    }
-
-    WorkerMessageCleanupCallback refusal_cleanup = retain_on_refusal ? NULL : cleanup;
-    if (UNLIKELY(workerMessageRejectUndeliverable(wid, refusal_cleanup, arg1, arg2, arg3)))
-    {
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-    }
-
-    worker_t *worker = getWorker(wid);
-    if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed)))
-    {
-        cancelMessage(refusal_cleanup, arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
-        return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
-    }
-
-    timed_worker_msg_t *msg            = getTimedWorkerMessage(cb, cleanup, arg1, arg2, arg3);
-    const uintptr_t     delay_ms_uiptr = (uintptr_t) delay_ms;
-
-    /* Arming directly is only safe on the owning event worker's thread. A
-     * foreign caller queues one by-value setup wrapper around this stable
-     * delayed record; no second pooled message is allocated. */
-    if (currentThreadOwnsWorker(wid))
-    {
-        return setupTimedTaskChecked(worker, (void *) delay_ms_uiptr, msg, NULL, retain_on_refusal)
-                   ? kWorkerMessageSubmitAccepted
-                   : (retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains
-                                        : kWorkerMessageSubmitRejectedCleanupRan);
-    }
-
-    const worker_message_submit_result_e setup_result =
-        retain_on_refusal
-            ? sendWorkerMessageForceQueueRetainOnRefusal(
-                  wid, setupTimedTask, cleanupQueuedTimedWorkerMessage, (void *) delay_ms_uiptr, msg, worker)
-            : sendWorkerMessageForceQueueWithCleanup(
-                  wid, setupTimedTask, cleanupQueuedTimedWorkerMessage, (void *) delay_ms_uiptr, msg, worker);
-    if (UNLIKELY(setup_result != kWorkerMessageSubmitAccepted))
-    {
-        if (retain_on_refusal)
-        {
-            reuseTimedWorkerMessage(msg);
-            return kWorkerMessageSubmitRejectedCallerRetains;
-        }
-        return kWorkerMessageSubmitRejectedCleanupRan;
-    }
-    return kWorkerMessageSubmitAccepted;
-}
-
 worker_message_submit_result_e sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback cb,
                                                                  WorkerMessageCleanupCallback cleanup,
                                                                  uint32_t delay_ms, void *arg1, void *arg2, void *arg3)
 {
-    return sendWorkerMessageTimedTransactional(wid, cb, cleanup, delay_ms, arg1, arg2, arg3, false);
+    return submitWorkerMessage(wid, cb, cleanup, delay_ms, arg1, arg2, arg3, false);
 }
 
 worker_message_submit_result_e sendWorkerMessageTimedRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
@@ -922,5 +738,5 @@ worker_message_submit_result_e sendWorkerMessageTimedRetainOnRefusal(wid_t wid, 
                                                                      uint32_t delay_ms, void *arg1, void *arg2,
                                                                      void *arg3)
 {
-    return sendWorkerMessageTimedTransactional(wid, cb, cleanup, delay_ms, arg1, arg2, arg3, true);
+    return submitWorkerMessage(wid, cb, cleanup, delay_ms, arg1, arg2, arg3, true);
 }

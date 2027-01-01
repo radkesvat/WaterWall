@@ -21,13 +21,17 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR", str(ROOT / "tests/support/python")))
-from wwtest.source_policy import analyze, line_of
+from wwtest.source_policy import analyze, line_of, mask_source
 
 SEARCH_DIRS = [ROOT / "core", ROOT / "ww", ROOT / "tunnels", ROOT / "scripts", ROOT / "tests"]
 
 TL_WID_ASSIGNMENT_RE = re.compile(r"\btl_wid\s*=")
 TEST_BIND_RE = re.compile(r"\btestWorker(?:Unbind|Bind)WID\b")
 PROD_BIND_RE = re.compile(r"\bworker(?:Unbind|Bind)CurrentThread\b")
+
+# A cast hides an incompatible first parameter from the compiler, including
+# in fixtures that call the same dispatcher as production.
+WORKER_CALLBACK_CAST_RE = re.compile(r"\(\s*WorkerMessageCallback\s*\)\s*(?=[A-Za-z_(&])")
 
 # `getWorkerXxx(getWID())` - a current-worker resource fetched by indexing with
 # an unvalidated WID. Use the getCurrentWorkerXxx() accessors instead.
@@ -159,6 +163,12 @@ def main() -> int:
                 is_tunnel_api = path.name == "api.c" and path.parent.name == "instance"
 
                 text = path.read_text(encoding="utf-8", errors="replace")
+                if "WorkerMessageCallback" in text:
+                    for cast in WORKER_CALLBACK_CAST_RE.finditer(mask_source(text)):
+                        violations.append(
+                            f"{path.relative_to(ROOT)}:{line_of(text, cast.start())}: "
+                            "declare four void * parameters and convert the worker inside the callback"
+                        )
                 lines = text.splitlines()
                 allowed_raw_wid_lines = allowed_raw_wid_comparison_lines(resolved_path, text)
 

@@ -876,7 +876,7 @@ static void echsnitrickDrainPendingOriginals(tunnel_t *t, const echsnitrick_flow
     }
 }
 
-static void echsnitrickRunDelayedOriginalRelease(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void echsnitrickRunDelayedOriginalRelease(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg2;
@@ -1020,7 +1020,7 @@ static bool echsnitrickScheduleOriginalRelease(tunnel_t *t, const echsnitrick_fl
 
 #ifdef IPMANIPULATOR_ECHSNI_TEST_HOOKS
     return ipmanipulatorEchSniTestScheduleTimed(wid,
-                                                (WorkerMessageCallback) echsnitrickRunDelayedOriginalRelease,
+                                                echsnitrickRunDelayedOriginalRelease,
                                                 echsnitrickCleanupDelayedOriginalRelease,
                                                 delay_ms,
                                                 t,
@@ -1028,7 +1028,7 @@ static bool echsnitrickScheduleOriginalRelease(tunnel_t *t, const echsnitrick_fl
                                                 release);
 #else
     return sendWorkerMessageTimedWithCleanup(wid,
-                                             (WorkerMessageCallback) echsnitrickRunDelayedOriginalRelease,
+                                             echsnitrickRunDelayedOriginalRelease,
                                              echsnitrickCleanupDelayedOriginalRelease,
                                              delay_ms,
                                              t,

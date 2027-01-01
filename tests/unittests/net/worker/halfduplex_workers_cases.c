@@ -119,15 +119,17 @@ static void halfWorkerResume(tunnel_t *t, line_t *line)
     if (tunnelProduceDownstream(t, line) == kTunnelFlowProceed)
         atomicAddExplicit(&hw.resumes, 1, memory_order_release);
 }
-static void halfWorkerReleasePressure(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void halfWorkerReleasePressure(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard arg2;
-    discard arg3;
+    worker_t *worker = worker_arg;
+    discard   arg2;
+    discard   arg3;
     tunnelReleaseInput(hw.transport_prev[worker->wid], hw.halves[worker->wid], false);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
-static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void halfWorkerCreate(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t      *worker = worker_arg;
     discard        arg2;
     discard        arg3;
     const unsigned index = worker->wid;
@@ -150,7 +152,7 @@ static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg
     tunnelNextUpstreamPayload(hw.transport_prev[index], line, halfWorkerBytes(intro, download ? 17 : 21));
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
-static void halfWorkerSend(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void halfWorkerSend(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard  worker;
     discard  arg2;
@@ -265,8 +267,7 @@ void testHalfDuplexWorkers(void)
             atomic_init(&done, false);
             halfWorkerCreate(getWorker(0), &done, NULL, NULL);
             atomicStoreExplicit(&done, false, memory_order_release);
-            require(sendWorkerMessageForceQueueWithCleanup(
-                        1, (WorkerMessageCallback) halfWorkerCreate, NULL, &done, NULL, NULL),
+            require(sendWorkerMessageForceQueueWithCleanup(1, halfWorkerCreate, NULL, &done, NULL, NULL),
                     "second-half submission failed");
             waitForAtomicBool(&done, "second half not created");
             if (backlog)
@@ -287,8 +288,7 @@ void testHalfDuplexWorkers(void)
                 halfWorkerReleasePressure(getWorker(0), &done, NULL, NULL);
             else
             {
-                require(sendWorkerMessageForceQueueWithCleanup(
-                            1, (WorkerMessageCallback) halfWorkerReleasePressure, NULL, &done, NULL, NULL),
+                require(sendWorkerMessageForceQueueWithCleanup(1, halfWorkerReleasePressure, NULL, &done, NULL, NULL),
                         "download Resume submission failed");
                 waitForAtomicBool(&done, "download Resume not submitted");
             }
@@ -296,8 +296,7 @@ void testHalfDuplexWorkers(void)
             atomicStoreExplicit(&done, false, memory_order_release);
             if (hw.download_first)
             {
-                require(sendWorkerMessageForceQueueWithCleanup(
-                            1, (WorkerMessageCallback) halfWorkerSend, NULL, &done, NULL, NULL),
+                require(sendWorkerMessageForceQueueWithCleanup(1, halfWorkerSend, NULL, &done, NULL, NULL),
                         "upload submission failed");
                 waitForAtomicBool(&done, "upload not submitted");
             }
@@ -310,8 +309,7 @@ void testHalfDuplexWorkers(void)
             tunnelCloseFrom(hw.next, hw.main);
             halfWorkerWait(&hw.finishes, 2);
             atomicStoreExplicit(&done, false, memory_order_release);
-            require(sendWorkerMessageForceQueueWithCleanup(
-                        1, (WorkerMessageCallback) pipeQueueBarrier, NULL, &done, NULL, NULL),
+            require(sendWorkerMessageForceQueueWithCleanup(1, pipeQueueBarrier, NULL, &done, NULL, NULL),
                     "cleanup barrier failed");
             waitForAtomicBool(&done, "cleanup barrier missing");
             discard wloopProcessEvents(getWorkerLoop(0), 0);

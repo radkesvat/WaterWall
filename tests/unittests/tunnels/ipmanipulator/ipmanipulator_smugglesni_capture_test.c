@@ -989,8 +989,6 @@ static void testCrossWorkerCaptureFailsOpenOnOwnerWorkers(void)
     destroyTestTunnel(t);
 }
 
-void ipmanipulatorReleasePendingCaptureOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3);
-
 static void testNonZeroDelayBatchOrdering(void)
 {
     tunnel_t  normal          = {0};

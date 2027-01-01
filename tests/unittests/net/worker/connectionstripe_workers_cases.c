@@ -134,10 +134,11 @@ static sbuf_t *stripeWorkerInput(worker_t *worker, const uint8_t *bytes, size_t 
     return buf;
 }
 
-static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void stripeWorkerCreateLane(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard  arg3;
-    unsigned index = (unsigned) (uintptr_t) arg2;
+    worker_t *worker = worker_arg;
+    discard   arg3;
+    unsigned  index = (unsigned) (uintptr_t) arg2;
     require(worker->wid == (index == 0 ? 1 - sw.target : sw.target), "Stripe lane created on the wrong worker");
     line_t *line    = twfObservedLine(sw.transport);
     sw.lanes[index] = line;
@@ -178,21 +179,23 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 
-static void stripeWorkerCloseLane(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void stripeWorkerCloseLane(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard arg2;
-    discard arg3;
-    line_t *line = sw.lanes[0];
+    worker_t *worker = worker_arg;
+    discard   arg2;
+    discard   arg3;
+    line_t   *line = sw.lanes[0];
     require(worker->wid == lineGetWID(line), "Stripe lane close ran on the wrong owner");
     tunnelCloseFrom(sw.transport, line);
     atomicAddExplicit(&sw.finishes, 1, memory_order_release);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 
-static void stripeWorkerDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void stripeWorkerDrain(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard arg2;
-    discard arg3;
+    worker_t *worker = worker_arg;
+    discard   arg2;
+    discard   arg3;
     sw.server->onWorkerQuiesce(sw.server, worker->wid, testShutdownContext());
     sw.server->onWorkerStop(sw.server, worker->wid, testShutdownContext());
     sw.wrapper->onWorkerStop(sw.wrapper, worker->wid, testShutdownContext());
@@ -274,19 +277,18 @@ void testConnectionStripeWorkers(void)
                     for (unsigned arrived = 0; arrived < 2; ++arrived)
                     {
                         unsigned index = arrived ^ order;
-                        stripeWorkerCall(index == 0 ? 1 - target : target,
-                                         (WorkerMessageCallback) stripeWorkerCreateLane,
-                                         (void *) (uintptr_t) index);
+                        stripeWorkerCall(
+                            index == 0 ? 1 - target : target, stripeWorkerCreateLane, (void *) (uintptr_t) index);
                     }
                     stripeWorkerWait(&sw.inits, 1);
                     stripeWorkerWait(&sw.ready, 1);
                     stripeWorkerWait(&sw.delivered, sw.trailing ? 1 : 0);
-                    stripeWorkerCall(1 - target, (WorkerMessageCallback) stripeWorkerCloseLane, NULL);
+                    stripeWorkerCall(1 - target, stripeWorkerCloseLane, NULL);
                     stripeWorkerWait(&sw.finishes, 2);
                     stripeWorkerWait(&sw.application_aborts, 1);
-                    stripeWorkerCall(1, (WorkerMessageCallback) stripeWorkerDrain, NULL);
-                    stripeWorkerCall(0, (WorkerMessageCallback) stripeWorkerDrain, NULL);
-                    stripeWorkerCall(1, (WorkerMessageCallback) pipeQueueBarrier, NULL);
+                    stripeWorkerCall(1, stripeWorkerDrain, NULL);
+                    stripeWorkerCall(0, stripeWorkerDrain, NULL);
+                    stripeWorkerCall(1, pipeQueueBarrier, NULL);
                     discard wloopProcessEvents(getWorkerLoop(0), 0);
                     line_t *observed[] = {sw.lanes[0], sw.lanes[1], sw.application};
                     for (unsigned i = 0; i < ARRAY_SIZE(observed); ++i)

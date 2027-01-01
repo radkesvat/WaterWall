@@ -331,7 +331,7 @@ static void ipmanipulatorRecyclePrestartPackets(tunnel_t *t, ipmanipulator_tls_p
     ipmanipulatorResetPrestartSlot(slot);
 }
 
-static void ipmanipulatorReleasePendingPrestartOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ipmanipulatorReleasePendingPrestartOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg3;
@@ -384,7 +384,7 @@ static bool ipmanipulatorSchedulePrestartTimeout(tunnel_t *t, uint32_t slot_inde
     };
 
     return sendWorkerMessageTimedWithCleanup(getCurrentWorkerWID(),
-                                             (WorkerMessageCallback) ipmanipulatorReleasePendingPrestartOnWorker,
+                                             ipmanipulatorReleasePendingPrestartOnWorker,
                                              ipmanipulatorCleanupPendingPrestartMessage,
                                              kIpManipulatorTlsPrestartTimeoutMs,
                                              t,
@@ -392,7 +392,7 @@ static bool ipmanipulatorSchedulePrestartTimeout(tunnel_t *t, uint32_t slot_inde
                                              NULL) == kWorkerMessageSubmitAccepted;
 }
 
-void ipmanipulatorReleasePendingCaptureOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+void ipmanipulatorReleasePendingCaptureOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg3;
@@ -450,7 +450,7 @@ static bool ipmanipulatorScheduleCaptureTimeout(tunnel_t *t, uint32_t slot_index
     };
 
     return sendWorkerMessageTimedWithCleanup(getCurrentWorkerWID(),
-                                             (WorkerMessageCallback) ipmanipulatorReleasePendingCaptureOnWorker,
+                                             ipmanipulatorReleasePendingCaptureOnWorker,
                                              ipmanipulatorCleanupPendingCaptureMessage,
                                              kIpManipulatorTlsCaptureTimeoutMs,
                                              t,
@@ -1891,8 +1891,9 @@ static uint64_t ipmanipulatorDelayBarrierNow(void)
 }
 #endif
 
-static void ipmanipulatorDelayBarrierRunTimer(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ipmanipulatorDelayBarrierRunTimer(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    const worker_t *worker = worker_arg;
     discard arg3;
 
     // The callback must run on a registered event worker; each live barrier
@@ -2049,13 +2050,9 @@ bool ipmanipulatorDelayBarrierSchedule(tunnel_t *t, const ipmanipulator_flow_key
     ipmanipulator_delay_timer_message_t *msg = memoryAllocate(sizeof(*msg));
 
     *msg = (ipmanipulator_delay_timer_message_t) {.key = *key, .kind = kind, .generation = generation, .wid = wid};
-    return sendWorkerMessageTimedWithCleanup(wid,
-                                             (WorkerMessageCallback) ipmanipulatorDelayBarrierRunTimer,
-                                             ipmanipulatorDelayBarrierCleanupTimer,
-                                             delay_ms,
-                                             t,
-                                             msg,
-                                             NULL) == kWorkerMessageSubmitAccepted;
+    return sendWorkerMessageTimedWithCleanup(
+               wid, ipmanipulatorDelayBarrierRunTimer, ipmanipulatorDelayBarrierCleanupTimer, delay_ms, t, msg, NULL) ==
+           kWorkerMessageSubmitAccepted;
 }
 
 ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHello(tunnel_t *t, line_t *l, sbuf_t *buf,

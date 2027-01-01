@@ -20,9 +20,9 @@ enum
     kGnsTestDeadlineMs = 60000,
 };
 
-static inline void gnsTestFirstWake(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static inline void gnsTestFirstWake(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard worker;
+    discard worker_arg;
     discard arg1;
     discard arg2;
     discard arg3;
@@ -47,12 +47,9 @@ static inline void gnsTestRuntimeStart(void)
     gnsRequire(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
-    /* A loop that runs makes its wake descriptors when it starts, before any session exists. This loop is only
-     * stepped, so it makes them for its first message. Send that message from this thread now; otherwise the first
-     * wake of the library's thread would make them while this thread steps the loop. */
+    /* Check worker admission on the wake channel prepared by startup before GNS threads start posting. */
     gnsRequire(sendWorkerMessageForceQueueWithCleanup(
-                   0, (WorkerMessageCallback) gnsTestFirstWake, gnsTestFirstWakeCancelled, NULL, NULL, NULL) ==
-                   kWorkerMessageSubmitAccepted,
+                   0, gnsTestFirstWake, gnsTestFirstWakeCancelled, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted,
                "the worker refused its first message");
     wloopUpdateTime(getWorkerLoop(0));
     discard wloopProcessEvents(getWorkerLoop(0), 0);

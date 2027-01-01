@@ -592,14 +592,12 @@ void lineDeliverDnsResult(line_t *line, tunnel_t *owner, LineDnsResolveFn callba
     pending->addrs             = count ? pending->owned : NULL;
     if (count)
         memoryCopy(pending->owned, addrs, bytes);
+    // The message owns this reference even on refusal. The caller still holds the line.
     lineRef(line);
-    if (sendWorkerMessageForceQueueRetainOnRefusal(
+    if (sendWorkerMessageForceQueueWithCleanup(
             lineGetWID(line), lineRunDnsResult, lineCancelDnsResult, pending, NULL, NULL) !=
         kWorkerMessageSubmitAccepted)
-    {
-        lineReleaseDnsResult(pending);
         tunnelFailLine(owner, line);
-    }
 }
 
 static void lineDnsResolveResult(void *userdata, int status, const char *error, const dns_resolved_addr_t *addrs,

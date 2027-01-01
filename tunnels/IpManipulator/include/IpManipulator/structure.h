@@ -686,7 +686,7 @@ bool ipmanipulatorTakeMatchingCaptureSlot(tunnel_t *t, uint32_t src_addr, uint32
                                           uint64_t owner_generation, bool match_any_generation,
                                           ipmanipulator_tls_capture_slot_t *out_slot);
 void ipmanipulatorReleaseCapturedPacketsNormal(tunnel_t *t, ipmanipulator_tls_capture_slot_t *slot);
-void ipmanipulatorReleasePendingCaptureOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3);
+void ipmanipulatorReleasePendingCaptureOnWorker(void *worker, void *arg1, void *arg2, void *arg3);
 bool ipmanipulatorFlushMatchingCaptureSlot(tunnel_t *t, uint32_t src_addr, uint32_t dst_addr, uint16_t src_port,
                                            uint16_t dst_port, ipmanipulator_tls_capture_kind_e kind);
 bool ipmanipulatorFlushMatchingPrestartSlot(tunnel_t *t, uint32_t src_addr, uint32_t dst_addr, uint16_t src_port,

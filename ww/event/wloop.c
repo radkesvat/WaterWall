@@ -1064,10 +1064,11 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
     return result;
 }
 
-bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
+static bool wloopPostQueuedEvent(wloop_t *loop, const wevent_t *ev, bool normal)
 {
     assert(loop != NULL && ev != NULL);
 
+    // Normalize the copy only. The caller may have supplied a stack event.
     wevent_t queued = *ev;
     queued.loop     = loop;
     if (queued.event_type == 0)
@@ -1079,64 +1080,33 @@ bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
         queued.event_id = wloopGetNextEventID();
     }
 
-    bool success = false;
+    // Both queues share the wake channel, but control admission outlives normal admission.
     mutexLock(&loop->custom_events_mutex);
-    if (! loop->normal_admission_open)
+    const bool open     = normal ? loop->normal_admission_open : loop->control_admission_open;
+    const bool accepted = open && wloopArmWakeupLocked(loop);
+    if (accepted)
     {
-        goto unlock;
+        event_queue *queue = normal ? &loop->custom_events : &loop->control_events;
+        if (queue->maxsize == 0)
+            event_queue_init(queue, CUSTOM_EVENT_QUEUE_INIT_SIZE);
+        event_queue_push_back(queue, &queued);
     }
-    if (! wloopArmWakeupLocked(loop))
+    else if (normal && open)
     {
         wloge("wloopPostEvent failed!");
-        goto unlock;
     }
-    if (loop->custom_events.maxsize == 0)
-    {
-        event_queue_init(&loop->custom_events, CUSTOM_EVENT_QUEUE_INIT_SIZE);
-    }
-    // Ownership contract: the queue stores a copy of *ev, so the caller may pass
-    // a stack object and does not need to keep it alive after this returns.
-    event_queue_push_back(&loop->custom_events, &queued);
-    success = true;
-unlock:
     mutexUnlock(&loop->custom_events_mutex);
-    return success;
+    return accepted;
+}
+
+bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
+{
+    return wloopPostQueuedEvent(loop, ev, true);
 }
 
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev)
 {
-    assert(loop != NULL && ev != NULL);
-
-    wevent_t queued = *ev;
-    queued.loop     = loop;
-    if (queued.event_type == 0)
-    {
-        queued.event_type = WEVENT_TYPE_CUSTOM;
-    }
-    if (queued.event_id == 0)
-    {
-        queued.event_id = wloopGetNextEventID();
-    }
-
-    bool success = false;
-    mutexLock(&loop->custom_events_mutex);
-    if (! loop->control_admission_open)
-    {
-        goto unlock;
-    }
-    if (! wloopArmWakeupLocked(loop))
-    {
-        goto unlock;
-    }
-    if (loop->control_events.maxsize == 0)
-    {
-        event_queue_init(&loop->control_events, CUSTOM_EVENT_QUEUE_INIT_SIZE);
-    }
-    event_queue_push_back(&loop->control_events, &queued);
-    success = true;
-unlock:
-    mutexUnlock(&loop->custom_events_mutex);
-    return success;
+    return wloopPostQueuedEvent(loop, ev, false);
 }
 
 static void wloopInit(wloop_t *loop)

@@ -122,10 +122,11 @@ typedef enum
     kLast,
     kRelease
 } http_action_t;
-static void perform(worker_t *worker, void *signal, void *argument, void *unused)
+static void perform(void *worker_arg, void *signal, void *argument, void *unused)
 {
-    discard unused;
-    wid_t   wid = worker->wid;
+    worker_t *worker = worker_arg;
+    discard   unused;
+    wid_t     wid = worker->wid;
     switch ((http_action_t) (uintptr_t) argument)
     {
     case kOpen: {
@@ -195,8 +196,7 @@ static void onWorker(wid_t wid, http_action_t action)
     if (wid == 0)
         perform(getWorker(0), &done, (void *) (uintptr_t) action, NULL);
     else
-        require(sendWorkerMessageForceQueueWithCleanup(
-                    wid, (WorkerMessageCallback) perform, NULL, &done, (void *) (uintptr_t) action, NULL),
+        require(sendWorkerMessageForceQueueWithCleanup(wid, perform, NULL, &done, (void *) (uintptr_t) action, NULL),
                 "HTTP owner callback refused");
     waitForAtomicBool(&done, "HTTP owner callback did not run");
 }

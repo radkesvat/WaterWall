@@ -351,12 +351,30 @@ static void requirePipeLineStateZero(tunnel_t *pipe_tunnel, line_t *line, const 
     }
 }
 
-void pipeQueueBarrier(worker_t *worker, void *arg1, void *arg2, void *arg3)
+void pipeQueueBarrier(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg2;
     discard arg3;
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
+}
+
+static void pipeDrainReturned(wevent_t *event)
+{
+    atomic_bool *done = weventGetUserdata(event);
+    atomicStoreExplicit(done, true, memory_order_release);
+}
+
+/* A worker message can signal while the current drain still accepts posts
+ * under its existing wake. In these fixtures one batch covers the preceding
+ * work. A custom event behind that wake runs after the drain returns. */
+static void pipeWaitForWorkerOneDrain(void)
+{
+    atomic_bool done;
+    atomic_init(&done, false);
+    wevent_t event = {.cb = pipeDrainReturned, .userdata = &done};
+    require(wloopPostEvent(getWorkerLoop(1), &event), "pipe drain observer refused");
+    waitForAtomicBool(&done, "worker 1 did not finish its pipe message drain");
 }
 
 static void testIngressContextCopy(tunnel_chain_t *chain)
@@ -550,16 +568,8 @@ void testPipePublicationIsLinearizedWithPreStop(void)
                           "worker did not open message admission for the live pipe fixture");
     }
 
-    /* Earlier identity cases intentionally leave a worker-1 message queued
-     * while the loops are stopped. Drain through a barrier before injecting a
-     * wakeup-post refusal, otherwise that old wakeup legitimately coalesces the
-     * new message before the refusal seam is reached. */
-    atomic_bool barrier_ran;
-    atomic_init(&barrier_ran, false);
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) pipeQueueBarrier, NULL, &barrier_ran, NULL, NULL),
-            "failed to admit the pipe queue-drain barrier");
-    waitForAtomicBool(&barrier_ran, "pipe queue-drain barrier did not run on worker 1");
+    // The identity cases leave a message queued on worker 1 before startup.
+    pipeWaitForWorkerOneDrain();
 
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
     const worker_message_enqueue_test_failure_e pipe_failures[] = {
@@ -847,6 +857,8 @@ static void pipeRunRefusalCase(bool upstream, bool finish, worker_message_enqueu
     sbuf_t                 *payload = finish ? NULL : pipeTestPayload(&lifetime);
     if (upstream)
     {
+        // The companion publishes its Init count inside the worker callback.
+        pipeWaitForWorkerOneDrain();
         workerMessagesEnqueueTestSetFailure(failure);
         if (finish)
         {
@@ -1011,8 +1023,7 @@ static void pipeWaitNextBatch(void *worker, void *done, void *arg2, void *arg3)
     /* A message appended before dispatch can share the wake it observes.
      * Post from the captured batch so the observer runs after its return. */
     require(sendWorkerMessageForceQueueWithCleanup(
-                ((worker_t *) worker)->wid, (WorkerMessageCallback) pipeQueueBarrier, NULL, done, NULL, NULL) ==
-                kWorkerMessageSubmitAccepted,
+                ((worker_t *) worker)->wid, pipeQueueBarrier, NULL, done, NULL, NULL) == kWorkerMessageSubmitAccepted,
             "pipe next-batch barrier refused");
 }
 

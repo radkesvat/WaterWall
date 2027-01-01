@@ -130,7 +130,7 @@ void workerMessageTimedDispatchTestSeam(worker_t *worker)
     require(wloopRequestQuiesce(worker->loop), "timed dispatch seam could not request quiescence");
 }
 
-static void workerLoopNestedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void workerLoopNestedCallback(void *worker, void *arg1, void *arg2, void *arg3)
 {
     worker_loop_blocker_t *blocker = arg1;
     discard                worker;
@@ -148,9 +148,9 @@ static void workerLoopNestedCleanup(void *arg1, void *arg2, void *arg3, worker_m
     atomicAddExplicit(&blocker->nested_cleanups, 1, memory_order_relaxed);
 }
 
-void workerLoopBlockerCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+void workerLoopBlockerCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard                worker;
+    worker_t              *worker = worker_arg;
     discard                arg2;
     discard                arg3;
     worker_loop_blocker_t *blocker = arg1;
@@ -161,12 +161,8 @@ void workerLoopBlockerCallback(worker_t *worker, void *arg1, void *arg2, void *a
     }
     if (blocker->run_nested_after_close)
     {
-        sendWorkerMessageWithCleanup(worker->wid,
-                                     (WorkerMessageCallback) workerLoopNestedCallback,
-                                     workerLoopNestedCleanup,
-                                     blocker,
-                                     NULL,
-                                     NULL);
+        sendWorkerMessageWithCleanup(
+            worker->wid, workerLoopNestedCallback, workerLoopNestedCleanup, blocker, NULL, NULL);
     }
 }
 

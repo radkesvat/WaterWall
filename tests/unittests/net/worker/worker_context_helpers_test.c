@@ -83,6 +83,9 @@ int main(int argc, char **argv)
     testWorkerMessageTunnelBoundary();
     testOwningWorkerOutsideCallbackQueues();
     testTransactionalEnqueueFailureStages();
+#ifdef WW_WORKER_MESSAGE_LINK_WRAP
+    testFirstWakeBeforeAppend();
+#endif
     testOtherWorkerQueues();
     testUnregisteredThreadQueues();
     testOutOfRangeCallerQueues();

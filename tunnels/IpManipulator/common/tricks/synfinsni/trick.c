@@ -423,7 +423,7 @@ static void synfinsnitrickReleaseTimedOutHold(tunnel_t *t, const ipmanipulator_f
     }
 }
 
-static void synfinsnitrickRunHoldTimeout(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void synfinsnitrickRunHoldTimeout(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
 
@@ -467,22 +467,11 @@ static void synfinsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipma
     // Refusal invokes cleanup synchronously, including the owner release.
     lineRef(l);
 #ifdef IPMANIPULATOR_SYNFIN_TEST_HOOKS
-    discard ipmanipulatorSynfinTestScheduleTimed(lineGetWID(l),
-                                                 (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
-                                                 synfinsnitrickCleanupHoldTimeout,
-                                                 delay_ms,
-                                                 t,
-                                                 l,
-                                                 context);
+    discard ipmanipulatorSynfinTestScheduleTimed(
+        lineGetWID(l), synfinsnitrickRunHoldTimeout, synfinsnitrickCleanupHoldTimeout, delay_ms, t, l, context);
 #else
-    const worker_message_submit_result_e result =
-        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                          (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
-                                          synfinsnitrickCleanupHoldTimeout,
-                                          delay_ms,
-                                          t,
-                                          l,
-                                          context);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        lineGetWID(l), synfinsnitrickRunHoldTimeout, synfinsnitrickCleanupHoldTimeout, delay_ms, t, l, context);
     discard result;
 #endif
 }
