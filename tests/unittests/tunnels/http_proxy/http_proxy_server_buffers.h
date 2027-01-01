@@ -55,104 +55,118 @@ static void inputCursorCases(tunnel_chain_t *chain)
 }
 
 #ifdef HPS_TRAILER_ALLOC_TEST
-static bool           track_trailers;
-static unsigned       trailer_allocations, trailer_frees;
-static hps_session_t *observed_session;
+/* Follow the actual parser results. One temporary header can coexist
+ * with the current upload's nominations while a response is parsed. */
 static struct
 {
-    hps_trailer_owner_t *owner;
-    bool                 header_freed;
-} trailer_slots[4];
-void *__real_memoryAllocate(size_t size);
-void *__wrap_memoryAllocate(size_t size);
-void *__wrap_memoryAllocate(size_t size)
+    hps_session_t     *session;
+    hp_header_block_t *header;
+    char              *names;
+    size_t             header_length, names_length;
+    unsigned           headers, copies, frees;
+} trailer_tracking;
+
+int __real_hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, hp_header_block_t **block);
+int __wrap_hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, hp_header_block_t **block);
+int __wrap_hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, hp_header_block_t **block)
 {
-    if (track_trailers && size == sizeof(hps_trailer_owner_t))
+    const int n = __real_hpStreamHeader(stream, scanned, limit, block);
+    if (trailer_tracking.session && n > 0)
     {
-        hps_trailer_owner_t *owner = __real_memoryAllocate(size);
-        require(owner != NULL, "trailer allocation fixture");
-        for (unsigned i = 0; i < ARRAY_SIZE(trailer_slots); ++i)
-            if (! trailer_slots[i].owner)
-            {
-                trailer_slots[i].owner        = owner;
-                trailer_slots[i].header_freed = false;
-                ++trailer_allocations;
-                return owner;
-            }
-        require(false, "trailer ownership ledger full");
+        require(! trailer_tracking.header && *block, "another complete header is still live");
+        trailer_tracking.header        = *block;
+        trailer_tracking.header_length = (size_t) n;
+        ++trailer_tracking.headers;
     }
-    return __real_memoryAllocate(size);
+    return n;
 }
+
+char *__real_hpCopyTrailerNames(const hps_header_t *header);
+char *__wrap_hpCopyTrailerNames(const hps_header_t *header);
+char *__wrap_hpCopyTrailerNames(const hps_header_t *header)
+{
+    char *names = __real_hpCopyTrailerNames(header);
+    if (trailer_tracking.session && names)
+    {
+        require(! trailer_tracking.names && *names && header->body.kind == kHpsBodyChunked,
+                "overlapping or unnecessary trailer nominations");
+        trailer_tracking.names        = names;
+        trailer_tracking.names_length = stringLength(names);
+        ++trailer_tracking.copies;
+    }
+    return names;
+}
+
 void __real_memoryFree(void *ptr);
 void __wrap_memoryFree(void *ptr);
 void __wrap_memoryFree(void *ptr)
 {
-    if (track_trailers && ptr)
-        for (unsigned i = 0; i < ARRAY_SIZE(trailer_slots); ++i)
-        {
-            hps_trailer_owner_t *owner = trailer_slots[i].owner;
-            if (! owner)
-                continue;
-            if (ptr == owner->storage)
-            {
-                require(observed_session->directions[0].trailer != owner &&
-                            observed_session->directions[1].trailer != owner,
-                        "header freed before owner detachment");
-                for (size_t n = 0; n < owner->length; ++n)
-                    require(owner->storage[n] == 0, "saved header was not wiped before free");
-                require(! trailer_slots[i].header_freed, "saved header freed twice");
-                trailer_slots[i].header_freed = true;
-            }
-            if (ptr == owner)
-            {
-                require(trailer_slots[i].header_freed, "trailer owner lost its saved header");
-                trailer_slots[i].owner = NULL;
-                ++trailer_frees;
-            }
-        }
+    if (ptr && ptr == trailer_tracking.header)
+    {
+        if (trailer_tracking.headers == 1)
+            require(! opens, "route Init ran before the request header was released");
+        for (size_t i = 0; i < trailer_tracking.header_length; ++i)
+            require(! trailer_tracking.header->text[i], "temporary HTTP header was not wiped before free");
+        trailer_tracking.header = NULL;
+    }
+    else if (ptr && ptr == trailer_tracking.names)
+    {
+        require(! trailer_tracking.session->trailer_names, "trailer names freed before detachment");
+        for (size_t i = 0; i < trailer_tracking.names_length; ++i)
+            require(! trailer_tracking.names[i], "trailer names were not wiped before free");
+        trailer_tracking.names = NULL;
+        ++trailer_tracking.frees;
+    }
     __real_memoryFree(ptr);
 }
-static void startTrailerTracking(void)
+
+static void startTrailerTracking(tunnel_chain_t *chain)
 {
-    require(! track_trailers, "nested allocation tracking");
-    trailer_allocations = trailer_frees = 0;
-    observed_session                    = session();
-    track_trailers                      = true;
+    require(! trailer_tracking.session, "nested trailer tracking");
+    resetClient(chain);
+    trailer_tracking.session = session();
+    trailer_tracking.headers = trailer_tracking.copies = trailer_tracking.frees = 0;
 }
 
-static void finishTrailerTracking(void)
+static void requireTrailerStorage(unsigned headers, unsigned copies, bool live)
 {
-    /* The fixture observation reference keeps this allocation valid through
-     * slot cleanup. No independent session or reference survives the line. */
+    require(trailer_tracking.headers == headers && ! trailer_tracking.header, "missing or retained temporary header");
+    require(trailer_tracking.copies == copies && trailer_tracking.frees + live == copies &&
+                (trailer_tracking.names != NULL) == live &&
+                trailer_tracking.session->trailer_names == trailer_tracking.names,
+            "wrong trailer nominations or release count");
+}
+
+static void finishTrailerTracking(unsigned headers, unsigned copies)
+{
+    /* The observation reference keeps the slot allocation valid through cleanup. */
+    requireTrailerStorage(headers, copies, false);
     clientClose();
-    require(! lineIsAlive(client) && ! observed_session->directions[0].trailer &&
-                ! observed_session->directions[1].trailer && trailer_frees == trailer_allocations,
-            "trailer owners survived session cleanup");
-    track_trailers   = false;
-    observed_session = NULL;
+    require(! lineIsAlive(client), "session survived client close");
+    requireTrailerStorage(headers, copies, false);
+    trailer_tracking.session = NULL;
     finishCase();
 }
 
 static void trailerOwnerCases(tunnel_chain_t *chain)
 {
     require(sizeof(hps_session_t) < sizeof(hps_header_t), "every line reserves a parsed HTTP header");
-    const char *requests[] = {"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n",
-                              "GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
-                              "POST http://a/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\na",
+    const char *requests[] = {connect_request,
+                              get_request,
+                              "POST http://a/ HTTP/1.1\r\nHost: a\r\nConnection: X-Up\r\nContent-Length: 1\r\n\r\na",
                               "HEAD http://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
-                              "GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n"};
+                              get_request};
     for (unsigned i = 0; i < ARRAY_SIZE(requests); ++i)
     {
-        resetClient(chain);
-        startTrailerTracking();
+        startTrailerTracking(chain);
         sendBytes(false, requests[i]);
         if (i)
             sendBytes(true,
-                      i == 3   ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                      : i == 4 ? "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"
-                               : "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nz");
-        require(opens == 1 && trailer_allocations == 0, "non-chunked effective body allocated trailer ownership");
-        finishTrailerTracking();
+                      i == 3   ? "HTTP/1.1 200 OK\r\nConnection: X-Down\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      : i == 4 ? "HTTP/1.1 304 Not Modified\r\nConnection: X-Down\r\nTransfer-Encoding: chunked\r\n\r\n"
+                               : "HTTP/1.1 200 OK\r\nConnection: X-Down\r\nContent-Length: 1\r\n\r\nz");
+        require(opens == 1 && ! client->aborting, "failed exchange without an effective chunked body");
+        finishTrailerTracking(i ? 2 : 1, 0);
     }
 
     tunnel_t *saved = proxy;
@@ -160,95 +174,106 @@ static void trailerOwnerCases(tunnel_chain_t *chain)
     hps_tstate_t *ts             = tunnelGetState(proxy);
     tunnel_t     *saved_fallback = ts->fallback;
     ts->fallback                 = fallback;
-    resetClient(chain);
-    startTrailerTracking();
-    sendBytes(false, "GET http://a/ HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic !!!\r\n\r\n");
-    require(fallback_opens == 1 && trailer_allocations == 0, "fallback allocated trailer context");
-    finishTrailerTracking();
+    startTrailerTracking(chain);
+    sendBytes(false, kFallbackRequest);
+    require(fallback_opens == 1 && ! stringCompare(sent, kFallbackRequest), "fallback changed the original request");
+    finishTrailerTracking(1, 0);
     ts->fallback = saved_fallback;
     useProxy(saved);
 
-    const char *chunk_request  = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
-                                 "Connection: X-No\r\nTrailer: X-End\r\n\r\n1\r\na\r\n";
-    const char *chunk_response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: X-No\r\n\r\n";
-    resetClient(chain);
-    startTrailerTracking();
-    sendBytes(false, chunk_request);
-    require(trailer_allocations == 1 && observed_session->directions[0].trailer, "chunked request lacks its owner");
-    sendBytes(true, "HTTP/1.1 103 Early Hints\r\n\r\n");
-    sendBytes(false, "0\r\nX-End: yes\r\n");
-    require(observed_session->directions[0].trailer && trailer_frees == 0, "fragmented trailer lost context");
-    sendBytes(false, "\r\nPOST http://b/later HTTP/1.1\r\nHost: b\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-    require(! observed_session->directions[0].trailer && trailer_frees == 1 && trailer_allocations == 1 &&
-                ! strstr(sent, "/later") && strstr(sent, "0\r\nX-End: yes\r\n\r\n"),
-            "completed request kept its owner or started a pipelined upload");
-    sendBytes(true, chunk_response);
-    require(trailer_allocations == 2 && observed_session->directions[1].trailer, "chunked response lacks its owner");
-    sendBytes(true, "1\r\nz\r\n0\r\nX-End: yes\r\n");
-    require(observed_session->directions[1].trailer, "fragmented response trailer lost context");
-    sendBytes(true, "\r\n");
-    require(! lineIsAlive(client) && ! client->aborting && client_finishes == 1 && opens == 1 && trailer_frees == 2 &&
-                trailer_allocations == 2 && strstr(received, "0\r\nX-End: yes\r\n\r\n"),
-            "final trailer did not complete exactly one exchange");
-    finishTrailerTracking();
+    startTrailerTracking(chain);
+    sendBytes(false, "GET http://a/ HTTP/1.1\r\nHost: a\r\nConnection: invalid item\r\n\r\n");
+    require(! opens && strstr(received, "400 Bad Request"), "invalid Connection field opened a route");
+    finishTrailerTracking(1, 0);
 
-    /* A final response cancels an unfinished upload even when both bodies are chunked. */
-    resetClient(chain);
-    startTrailerTracking();
+    startTrailerTracking(chain);
+    sendBytes(false, "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: , ,\t\r\n\r\n");
+    requireTrailerStorage(1, 0, false);
+    sendBytes(false, "0\r\n\r\n");
+    sendBytes(true, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    requireTrailerStorage(2, 0, false);
+    sendBytes(true, "0\r\n\r\n");
+    require(! lineIsAlive(client) && ! client->aborting && client_finishes == 1, "tokenless exchange failed");
+    finishTrailerTracking(2, 0);
+
+    const char *chunk_request  = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+                                 "Connection: X-Up\r\ncONNection: X-No\r\nTrailer: X-End\r\n\r\n1\r\na\r\n";
+    const char *chunk_response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                                 "Connection: X-Down\r\nConnection: X-No\r\n\r\n";
+    const char *interim        = "HTTP/1.1 103 Early Hints\r\nConnection: X-Hint\r\n\r\n";
+    startTrailerTracking(chain);
+    sendBytes(false, chunk_request);
+    requireTrailerStorage(1, 1, true);
+    sendBytes(true, interim);
+    requireTrailerStorage(2, 1, true);
+    sendBytes(false, "0\r\nX-Hint: yes\r\nX-End: yes\r\n");
+    requireTrailerStorage(2, 1, true);
+    sendBytes(false, "\r\nPOST http://b/later HTTP/1.1\r\nHost: b\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    requireTrailerStorage(2, 1, false);
+    require(! strstr(sent, "/later") && strstr(sent, "0\r\nX-Hint: yes\r\nX-End: yes\r\n\r\n"),
+            "informational response changed the upload or a pipelined request escaped");
+    sendBytes(true, chunk_response);
+    sendBytes(true, "1\r\nz\r\n0\r\nX-End: yes\r\n");
+    requireTrailerStorage(3, 2, true);
+    sendBytes(true, "\r\n");
+    require(! lineIsAlive(client) && ! client->aborting && client_finishes == 1 && opens == 1 &&
+                strstr(received, "0\r\nX-End: yes\r\n\r\n"),
+            "final trailer did not complete exactly one exchange");
+    finishTrailerTracking(3, 2);
+
+    /* An early final response replaces the upload's rules before it starts its own body. */
+    startTrailerTracking(chain);
     sendBytes(false, chunk_request);
     sendBytes(true, chunk_response);
-    require(! observed_session->directions[0].trailer && observed_session->directions[1].trailer &&
-                trailer_allocations == 2 && trailer_frees == 1,
-            "early final response retained canceled upload context or lost response context");
-    sendBytes(true, "0\r\n\r\n");
-    require(! lineIsAlive(client) && trailer_frees == 2, "early final completion leaked context");
-    finishTrailerTracking();
+    requireTrailerStorage(2, 2, true);
+    sendBytes(true, "0\r\nX-Up: yes\r\n\r\n");
+    require(! lineIsAlive(client) && ! client->aborting && strstr(received, "0\r\nX-Up: yes\r\n\r\n"),
+            "canceled upload nominations applied to the response");
+    finishTrailerTracking(2, 2);
 
     for (unsigned down = 0; down < 2; ++down)
     {
-        for (unsigned nominated = 0; nominated < 2; ++nominated)
+        const char *bad[] = {"0\r\nContent-Type: bad\r\n\r\n",
+                             "0\r\nx-nO: bad\r\n\r\n",
+                             down ? "0\r\nx-DOwn: bad\r\n\r\n" : "0\r\nX-uP: bad\r\n\r\n"};
+        for (unsigned i = 0; i < ARRAY_SIZE(bad); ++i)
         {
-            resetClient(chain);
-            startTrailerTracking();
-            sendBytes(false, down ? requests[1] : chunk_request);
-            if (down)
-                sendBytes(true, chunk_response);
-            else
+            startTrailerTracking(chain);
+            sendBytes(false, down ? get_request : chunk_request);
+            sendBytes(true, down ? chunk_response : interim);
+            if (! down)
                 submitClientPressure(true);
-            sendBytes(down, nominated ? "0\r\nX-No: bad\r\n\r\n" : "0\r\nContent-Type: bad\r\n\r\n");
-            require(! observed_session->directions[down].trailer && trailer_frees == 1 && trailer_allocations == 1,
-                    "forbidden trailer error retained context");
+            sendBytes(down, bad[i]);
+            requireTrailerStorage(2, 1, false);
             if (! down && lineCanStartWork(client, prev))
                 submitClientPressure(false);
-            require(! lineIsAlive(client) && ! strstr(down ? received : sent, ": bad"),
+            require(! lineIsAlive(client) && ! strstr(down ? received : sent, ": bad") &&
+                        (down ? client->aborting : strstr(received, "400 Bad Request") != NULL),
                     "forbidden trailer was forwarded or accepted");
-            finishTrailerTracking();
+            finishTrailerTracking(2, 1);
         }
-        resetClient(chain);
-        startTrailerTracking();
-        sendBytes(false, down ? requests[1] : chunk_request);
+        startTrailerTracking(chain);
+        sendBytes(false, down ? get_request : chunk_request);
         if (down)
             sendBytes(true, chunk_response);
-        require(trailer_allocations == 1 && ! trailer_frees, "missing owner before forced cleanup");
+        requireTrailerStorage(down ? 2 : 1, 1, true);
         tunnelFailLine(prev, client);
         settleServer();
-        require(! lineIsAlive(client) && client->aborting && ! client_finishes && trailer_frees == 1,
-                "aborting a partial chunked body leaked its owner or emitted Finish");
-        finishTrailerTracking();
+        require(! lineIsAlive(client) && client->aborting && ! client_finishes,
+                "aborting a partial chunked body emitted Finish");
+        finishTrailerTracking(down ? 2 : 1, 1);
     }
 
     const unsigned close_events[] = {1, 8, 3};
     for (unsigned i = 0; i < ARRAY_SIZE(close_events); ++i)
     {
-        resetClient(chain);
-        startTrailerTracking();
+        startTrailerTracking(chain);
         if (i == 2)
-            sendBytes(false, requests[1]);
+            sendBytes(false, get_request);
         close_on = close_events[i];
         sendBytes(i == 2, i == 2 ? chunk_response : chunk_request);
-        require(! lineIsAlive(client) && trailer_allocations == 1 && trailer_frees == 1,
-                "callback close did not settle the trailer owner exactly once");
-        finishTrailerTracking();
+        require(! lineIsAlive(client), "callback close left the session live");
+        finishTrailerTracking(i == 2 ? 2 : 1, 1);
     }
 }
 #endif

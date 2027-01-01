@@ -8,7 +8,7 @@ void hpcFinishResponse(tunnel_t *t, line_t *l)
     {
         if (ts->verbose)
             LOGD("HttpProxyClient: response truncated");
-        if (ls->accepted || ls->header_started || tunnelReceiverPayloadPending(t, l, true))
+        if (ls->accepted || ls->header_scanned != 0 || tunnelReceiverPayloadPending(t, l, true))
             tunnelFailLine(t, l);
     }
 }

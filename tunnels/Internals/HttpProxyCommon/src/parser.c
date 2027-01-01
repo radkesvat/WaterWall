@@ -1,15 +1,5 @@
 #include "HttpProxyCommon/parser.h"
 
-bool hpAsciiEqual(const char *a, const char *b)
-{
-    while (*a && *b && asciiCaseEqual((unsigned char) *a, (unsigned char) *b))
-    {
-        ++a;
-        ++b;
-    }
-    return *a == *b;
-}
-
 static bool token(unsigned char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -138,40 +128,39 @@ bool hpsAuthority(const char *text, size_t len, bool explicit_port, hps_authorit
     return true;
 }
 
-static bool listContains(const char *value, const char *name, bool *valid)
+/* Validate a whole field before testing its nominations. Compact only the
+ * mutable copy. Empty list elements carry no name, even across fields. */
+static unsigned parseConnection(char *value)
 {
-    bool        found = false;
-    const char *p     = value;
+    char       *out = value;
+    const char *p   = value;
     while (*p)
     {
-        while (*p == ' ' || *p == '\t' || *p == ',')
-            ++p;
+        p += strspn(p, " \t,");
         if (! *p)
             break;
-        const char *start = p;
-        while (token((unsigned char) *p))
-            ++p;
-        if (p == start)
-        {
-            *valid = false;
-            return false;
-        }
-        if ((size_t) (p - start) == stringLength(name))
-        {
-            bool match = true;
-            for (size_t i = 0; i < (size_t) (p - start); ++i)
-                match &= asciiCaseEqual((unsigned char) start[i], (unsigned char) name[i]);
-            found |= match;
-        }
-        while (*p == ' ' || *p == '\t')
-            ++p;
+        if (! token((unsigned char) *p))
+            return 400;
+        if (out != value)
+            *out++ = ',';
+        do
+            *out++ = *p++;
+        while (token((unsigned char) *p));
+        p += strspn(p, " \t");
         if (*p && *p != ',')
-        {
-            *valid = false;
-            return false;
-        }
+            return 400;
     }
-    return found;
+    *out = 0;
+
+    if (stringAsciiCaseContainsToken(value, "upgrade"))
+        return 501;
+    /* These fields cannot be erased by a Connection nomination. */
+    static const char *const protected_names[] = {
+        "host", "content-length", "transfer-encoding", "proxy-authorization", "expect"};
+    for (size_t i = 0; i < ARRAY_SIZE(protected_names); ++i)
+        if (stringAsciiCaseContainsToken(value, protected_names[i]))
+            return 400;
+    return 0;
 }
 
 static bool field(char *line, hps_field_t *f)
@@ -271,7 +260,7 @@ static unsigned parseHeader(char *block, size_t len, bool response, bool respons
             char scheme[8];
             memoryCopy(scheme, h->target, 7);
             scheme[7] = 0;
-            if (! hpAsciiEqual(scheme, "http://"))
+            if (! stringAsciiCaseEquals(scheme, "http://"))
                 return 501;
             const char *authority = h->target + 7;
             const char *path      = authority + strcspn(authority, "/?");
@@ -304,56 +293,50 @@ static unsigned parseHeader(char *block, size_t len, bool response, bool respons
         hps_field_t *f = &h->fields[h->count++];
         if (! field(line, f))
             return 400;
-        if (tunnel_response && (hpAsciiEqual(f->name, "Content-Length") || hpAsciiEqual(f->name, "Transfer-Encoding")))
+        if (tunnel_response &&
+            (stringAsciiCaseEquals(f->name, "Content-Length") || stringAsciiCaseEquals(f->name, "Transfer-Encoding")))
         {
             /* A successful CONNECT switches protocols at the header terminator.
              * Generic field syntax still applies; body framing does not. */
         }
-        else if (hpAsciiEqual(f->name, "Content-Length"))
+        else if (stringAsciiCaseEquals(f->name, "Content-Length"))
         {
             if (h->has_length || ! number(f->value, &h->length))
                 return 400;
             h->has_length = true;
         }
-        else if (hpAsciiEqual(f->name, "Transfer-Encoding"))
+        else if (stringAsciiCaseEquals(f->name, "Transfer-Encoding"))
         {
-            if (h->chunked || ! hpAsciiEqual(f->value, "chunked") || h->http10)
+            if (h->chunked || ! stringAsciiCaseEquals(f->value, "chunked") || h->http10)
                 return 501;
             h->chunked = true;
         }
-        else if (hpAsciiEqual(f->name, "Connection"))
+        else if (stringAsciiCaseEquals(f->name, "Connection"))
         {
-            bool valid = true;
-            if (listContains(f->value, "upgrade", &valid))
-                return 501;
-            /* These cannot be erased by a Connection nomination. */
-            const char *protected[] = {"host", "content-length", "transfer-encoding", "proxy-authorization", "expect"};
-            for (size_t i = 0; i < ARRAY_SIZE(protected); ++i)
-                if (listContains(f->value, protected[i], &valid))
-                    return 400;
-            if (! valid)
-                return 400;
+            const unsigned error = parseConnection(f->value);
+            if (error)
+                return error;
         }
-        else if (hpAsciiEqual(f->name, "Upgrade"))
+        else if (stringAsciiCaseEquals(f->name, "Upgrade"))
             return 501;
-        else if (! response && hpAsciiEqual(f->name, "Host"))
+        else if (! response && stringAsciiCaseEquals(f->name, "Host"))
         {
             hps_authority_t ignored;
             if (++hosts > 1 || ! hpsAuthority(f->value, stringLength(f->value), false, &ignored))
                 return 400;
         }
-        else if (! response && hpAsciiEqual(f->name, "Proxy-Authorization"))
+        else if (! response && stringAsciiCaseEquals(f->name, "Proxy-Authorization"))
         {
             if (++auths > 1)
                 return 400;
             h->credentials = f->value;
         }
-        else if (! response && hpAsciiEqual(f->name, "Expect"))
+        else if (! response && stringAsciiCaseEquals(f->name, "Expect"))
         {
-            if (++expects > 1 || ! hpAsciiEqual(f->value, "100-continue") || h->connect)
+            if (++expects > 1 || ! stringAsciiCaseEquals(f->value, "100-continue") || h->connect)
                 return 417;
         }
-        else if (! response && h->options && hpAsciiEqual(f->name, "Max-Forwards"))
+        else if (! response && h->options && stringAsciiCaseEquals(f->name, "Max-Forwards"))
         {
             if (h->has_max_forwards || ! number(f->value, &h->max_forwards))
                 return 400;
@@ -409,29 +392,74 @@ unsigned hpParseResponse(char *block, size_t len, hp_response_context_t context,
     return result ? result : h->http10 ? 505 : 0;
 }
 
+static bool fixedHopField(const char *name)
+{
+    static const char *const fixed[] = {"Connection",
+                                        "Proxy-Connection",
+                                        "Keep-Alive",
+                                        "TE",
+                                        "Trailer",
+                                        "Transfer-Encoding",
+                                        "Upgrade",
+                                        "Proxy-Authorization",
+                                        "Proxy-Authenticate",
+                                        "Content-Length"};
+    return stringAsciiCaseEqualsAny(name, fixed, ARRAY_SIZE(fixed));
+}
+
 bool hpHeaderIsHop(const hps_header_t *h, const char *name)
 {
-    const char *fixed[] = {"Connection",
-                           "Proxy-Connection",
-                           "Keep-Alive",
-                           "TE",
-                           "Trailer",
-                           "Transfer-Encoding",
-                           "Upgrade",
-                           "Proxy-Authorization",
-                           "Proxy-Authenticate",
-                           "Content-Length"};
-    for (size_t i = 0; i < ARRAY_SIZE(fixed); ++i)
-        if (hpAsciiEqual(name, fixed[i]))
-            return true;
+    if (fixedHopField(name))
+        return true;
     for (unsigned i = 0; i < h->count; ++i)
-        if (hpAsciiEqual(h->fields[i].name, "Connection"))
-        {
-            bool valid = true;
-            if (listContains(h->fields[i].value, name, &valid))
-                return true;
-        }
+        if (stringAsciiCaseEquals(h->fields[i].name, "Connection") &&
+            stringAsciiCaseContainsToken(h->fields[i].value, name))
+            return true;
     return false;
+}
+
+/* Each compacted field plus its separator fits in the original field line.
+ * Measure and copy by byte count. One field can nominate many names. */
+static size_t collectTrailerNames(const hps_header_t *h, char *out)
+{
+    size_t size = 0;
+    for (unsigned i = 0; i < h->count; ++i)
+    {
+        const hps_field_t *f = &h->fields[i];
+        if (! *f->value || ! stringAsciiCaseEquals(f->name, "Connection"))
+            continue;
+        const size_t n = stringLength(f->value);
+        if (out)
+        {
+            memoryCopy(out + size, f->value, n);
+            out[size + n] = ',';
+        }
+        size += n + 1;
+    }
+    return size;
+}
+
+char *hpCopyTrailerNames(const hps_header_t *h)
+{
+    if (h->body.kind != kHpsBodyChunked)
+        return NULL;
+    const size_t size = collectTrailerNames(h, NULL);
+    if (! size)
+        return NULL;
+    char *names = memoryAllocate(size);
+    collectTrailerNames(h, names);
+    names[size - 1] = 0;
+    return names;
+}
+
+void hpClearTrailerNames(char **names)
+{
+    char *owned = *names;
+    if (! owned)
+        return;
+    *names = NULL;
+    memorySecureZero(owned, stringLength(owned));
+    memoryFree(owned);
 }
 
 static bool chunkSize(char *p, uint64_t *value)
@@ -495,7 +523,7 @@ static bool chunkSize(char *p, uint64_t *value)
     return true;
 }
 
-int hpsBodyStep(hps_body_t *b, const unsigned char *data, size_t len, bool decode, const hps_header_t *header,
+int hpsBodyStep(hps_body_t *b, const unsigned char *data, size_t len, bool decode, const char *trailer_names,
                 size_t *used, bool *emit)
 {
     *used = 0;
@@ -556,26 +584,11 @@ int hpsBodyStep(hps_body_t *b, const unsigned char *data, size_t len, bool decod
             hps_field_t f;
             if (++b->trailer_fields > kHpsTrailerFields || ! field(line, &f))
                 return -1;
-            if (header && hpHeaderIsHop(header, f.name))
+            static const char *const forbidden[] = {
+                "Host", "Authorization", "Content-Encoding", "Content-Type", "Content-Range"};
+            if (fixedHopField(f.name) || stringAsciiCaseEqualsAny(f.name, forbidden, ARRAY_SIZE(forbidden)) ||
+                stringAsciiCaseContainsToken(trailer_names, f.name))
                 return -1;
-            const char *forbidden[] = {"Content-Length",
-                                       "Transfer-Encoding",
-                                       "Host",
-                                       "Connection",
-                                       "Trailer",
-                                       "Authorization",
-                                       "Proxy-Authorization",
-                                       "Proxy-Authenticate",
-                                       "TE",
-                                       "Upgrade",
-                                       "Keep-Alive",
-                                       "Proxy-Connection",
-                                       "Content-Encoding",
-                                       "Content-Type",
-                                       "Content-Range"};
-            for (size_t i = 0; i < ARRAY_SIZE(forbidden); ++i)
-                if (hpAsciiEqual(f.name, forbidden[i]))
-                    return -1;
         }
     }
     else
@@ -590,7 +603,7 @@ int hpsBodyStep(hps_body_t *b, const unsigned char *data, size_t len, bool decod
     return 1;
 }
 
-int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, char **block)
+int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, hp_header_block_t **block)
 {
     size_t bound = min(streamAvailable(stream), limit);
     /* Probe only a prefix on the first pass, even with a large coalesced
@@ -608,18 +621,27 @@ int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, char *
         {
             if (p[i] != '\n' || memoryCompare(p + i - 3, "\r\n\r\n", 4))
                 continue;
-            *block = memoryAllocate(i + 2);
-            memoryCopy(*block, p, i + 1);
-            (*block)[i + 1] = 0;
-            *scanned        = 0;
-            return (int) (i + 1);
+            const size_t       length = i + 1;
+            hp_header_block_t *copy   = memoryAllocate(sizeof(*copy) + length + 1);
+            memoryCopy(copy->text, p, length);
+            copy->text[length] = 0;
+            *block             = copy;
+            *scanned           = 0;
+            return (int) length;
         }
         *scanned = n;
     }
     return bound == limit ? -431 : 0;
 }
 
-int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const hps_header_t *header,
+void hpReleaseHeader(hp_header_block_t *block, size_t length)
+{
+    /* Parsing inserts NULs throughout the copy, including before credentials. */
+    memorySecureZero(block, sizeof(*block) + length + 1);
+    memoryFree(block);
+}
+
+int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const char *trailer_names,
                      size_t *used, bool *emit)
 {
     size_t         available = min(streamAvailable(stream), limit);
@@ -649,5 +671,5 @@ int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, boo
             n = min(n * 2, available);
         }
     }
-    return hpsBodyStep(body, prefix, available, decode, header, used, emit);
+    return hpsBodyStep(body, prefix, available, decode, trailer_names, used, emit);
 }

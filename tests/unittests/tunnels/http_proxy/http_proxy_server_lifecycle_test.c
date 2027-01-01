@@ -277,7 +277,7 @@ static void backendInit(tunnel_t *t, line_t *l)
     require(lineGetRoutingContext(l)->local_listener_port == 8080 &&
                 lineGetRoutingContext(l)->peer_source_port == 54321 && lineGetSourceAddressContext(l)->proto_tcp,
             "ingress context did not survive selection");
-    const bool http = session()->phase == kHpsExchange;
+    const bool http = session()->phase == kHpsAwaitFinal;
     require(linePrefersOrdinaryReadUpstream(l) == http && linePrefersOrdinaryReadDownstream(l) == http,
             "backend Init saw incorrect ordinary read preferences");
     backend = t;
@@ -464,7 +464,7 @@ static void httpStartupCases(tunnel_chain_t *chain)
             finishCase();
             continue;
         }
-        require(session()->phase == kHpsExchange && session()->established == establish_on_request &&
+        require(session()->phase == kHpsAwaitFinal && session()->established == establish_on_request &&
                     (session()->connect_at == 0) == establish_on_request,
                 "first write changed the connect deadline without transport Est");
         sendBytes(false, "new");
@@ -541,7 +541,7 @@ static void openingFailureCases(tunnel_chain_t *chain)
             fireServerTimer();
             wloopUpdateTime(getWorkerLoop(0));
         }
-        require(session()->phase == (cases[i].local_error ? kHpsError : kHpsExchange),
+        require(session()->phase == (cases[i].local_error ? kHpsError : kHpsAwaitFinal),
                 "wrong local error state before opening refusal");
         wloopEnterOperation();
         require(tunnelTryRejectOpen(backend, client, cases[i].failure, 0), "opening refusal lost its HTTP owner");
@@ -885,8 +885,8 @@ static void blockedRelay(tunnel_chain_t *chain)
 
 static const char *parkChunkStream(tunnel_chain_t *chain, bool down, const char *body)
 {
-    const char *post  = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const char *reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const char *post  = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: X-Hop\r\n\r\n";
+    const char *reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: X-Hop\r\n\r\n";
     resetClient(chain);
     sendBytes(false, down ? get_request : post);
     if (down)
@@ -932,6 +932,17 @@ static void blockedChunkStream(tunnel_chain_t *chain)
         require(! lineIsAlive(client) && ! client->aborting && ! stringCompare(start, body) &&
                     client_finishes == down && closes == ! down,
                 "unblocking HTTP lost chunk data or Finish");
+        finishCase();
+
+        /* Finish cancels the opposite direction. The blocked body still
+         * needs its Connection nominations when the trailer becomes readable. */
+        start = parkChunkStream(chain, down, "1\r\nx\r\n0\r\nx-hop: forbidden\r\n\r\n");
+        (down ? backendEof : clientClose)();
+        require(tunnelFinishIsDeferred(proxy, client) && ! *start, "Finish overtook the blocked chunk");
+        relayGate(down, false);
+        require(! lineIsAlive(client) && client->aborting && ! client_finishes && ! closes && *start &&
+                    ! strstr(start, "forbidden") && ! strstr(received, "502"),
+                "deferred Finish accepted a nominated trailer or sent a second reply");
         finishCase();
 
         /* This time the body receiver sees EOF while draining its first

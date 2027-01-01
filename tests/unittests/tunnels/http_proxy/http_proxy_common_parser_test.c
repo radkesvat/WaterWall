@@ -1,7 +1,7 @@
 /*
  * Covers: http proxy common parser; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: parse
+ * Cases: parse, connectionGrammar, trailerNames
  * CTest: waterwall.http_proxy_common_parser_unit
  */
 #include "HttpProxyCommon/parser.h"
@@ -19,9 +19,93 @@ static unsigned parse(const char *wire, hp_response_context_t context, hps_heade
     return hpParseResponse(storage, length, context, header);
 }
 
+static void connectionGrammar(void)
+{
+    const struct
+    {
+        const char *value;
+        unsigned    status;
+    } cases[] = {{"X-Ok, hOsT", 400},
+                 {"Content-Length", 400},
+                 {"Transfer-Encoding", 400},
+                 {"Proxy-Authorization", 400},
+                 {"Expect", 400},
+                 {"X-Ok Y", 400},
+                 {"X-Ok, \"quoted\"", 400},
+                 {"Host, uPgRaDe", 501},
+                 {"Upgrade, invalid/", 400}};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        char         wire[256];
+        hps_header_t header;
+        stringNPrintf(
+            wire, sizeof(wire), "HTTP/1.1 200 OK\r\nConnection: X-First\r\nConnection: %s\r\n\r\n", cases[i].value);
+        require(hpParseResponse(wire, stringLength(wire), kHpResponseToConnect, &header) == cases[i].status,
+                cases[i].value);
+    }
+}
+
+static void trailerNames(void)
+{
+    const struct
+    {
+        unsigned              status;
+        hp_response_context_t context;
+        const char           *connection;
+        hps_body_kind_t       kind;
+    } cases[] = {{200, kHpResponseToConnect, "Connection: X-Hop\r\n", kHpsBodyDone},
+                 {200, kHpResponseToHead, "Connection: X-Hop\r\n", kHpsBodyDone},
+                 {304, kHpResponseOrdinary, "Connection: X-Hop\r\n", kHpsBodyDone},
+                 {200, kHpResponseOrdinary, "", kHpsBodyChunked},
+                 {200, kHpResponseOrdinary, "Connection:\r\nConnection: , \t,,\r\n", kHpsBodyChunked}};
+    char         wire[2048];
+    hps_header_t header;
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        stringNPrintf(wire,
+                      sizeof(wire),
+                      "HTTP/1.1 %u OK\r\n%sTransfer-Encoding: chunked\r\n\r\n",
+                      cases[i].status,
+                      cases[i].connection);
+        require(! hpParseResponse(wire, stringLength(wire), cases[i].context, &header) &&
+                    header.body.kind == cases[i].kind && ! hpCopyTrailerNames(&header),
+                "saved trailer names without a chunked body and nominations");
+    }
+
+    /* A 205 can carry a zero chunk and trailers. The field count does not bound its nominations. */
+    stringCopy(wire, "HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\nConnection: ");
+    size_t n = stringLength(wire);
+    for (unsigned i = 0; i < kHpsFieldLimit; ++i)
+        require(stringAppendFormat(wire, sizeof(wire), &n, "X-%u,", i), "fixture capacity");
+    require(stringAppendFormat(wire, sizeof(wire), &n, "X-Last\r\n\r\n"), "fixture capacity");
+    require(! hpParseResponse(wire, n, kHpResponseOrdinary, &header), "chunked 205");
+    hps_body_t body  = header.body;
+    char      *names = hpCopyTrailerNames(&header);
+    memoryZero(wire, sizeof(wire));
+    memoryZero(&header, sizeof(header));
+    size_t     used;
+    bool       emit;
+    hps_body_t invalid = body;
+    require(hpsBodyStep(&invalid, (const unsigned char *) "1\r\n", 3, true, names, &used, &emit) == kHpBodyInvalid,
+            "205 allowed a nonempty chunk");
+    require(names && hpsBodyStep(&body, (const unsigned char *) "0\r\n", 3, true, names, &used, &emit) == 1,
+            "205 lost trailer context");
+    const unsigned char last[] = "x-LAST: 1\r\n";
+    invalid                    = body;
+    require(hpsBodyStep(&invalid, last, sizeof(last) - 1, true, names, &used, &emit) == kHpBodyInvalid,
+            "lost a nomination beyond the header field limit");
+    require(hpsBodyStep(&body, (const unsigned char *) "\r\n", 2, true, names, &used, &emit) == 1 &&
+                body.kind == kHpsBodyDone && ! emit,
+            "205 empty trailer section did not finish");
+    hpClearTrailerNames(&names);
+    require(! names, "cleared names still attached");
+}
+
 int main(void)
 {
     testCaseSet("http_proxy_common_parser_test");
+    connectionGrammar();
+    trailerNames();
     hps_header_t header;
     const char  *framing[] = {"Content-Length: 7\r\n",
                               "Transfer-Encoding: chunked\r\n",

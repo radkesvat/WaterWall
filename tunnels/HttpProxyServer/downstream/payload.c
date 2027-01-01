@@ -7,42 +7,30 @@ input_result_t httpproxyserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, in
 
 bool hpsProcessResponse(hps_session_t *s)
 {
-    hps_direction_state_t *down = &s->directions[kHpsDownstream];
-
-    char *block = NULL;
-    int   n     = hpsReadHeader(s, kHpsDownstream, &block);
-    if (! n)
-        return false;
-    if (n < 0)
-    {
-        hpsFail(s, 502);
-        return true;
-    }
+    hp_header_block_t *block;
+    const int          n = hpsReadHeader(s, kHpsDownstream, &block);
+    if (n <= 0)
+        return n < 0;
     streamConsume(inputStream(tunnelInput(s->t, s->line, false)), (size_t) n);
-    hps_header_t h;
-    unsigned     error = hpsParseHeader(block, (size_t) n, true, s->head, &h);
-    if (! error && h.status < 200 && ++s->informationals > kHpsInformationalLimit)
-        error = 502;
-    if (! error)
+
+    hps_header_t *h  = &block->parsed;
+    bool          ok = hpsParseHeader(block->text, (size_t) n, true, s->head, h) == 0;
+    if (ok && h->status < 200)
     {
-        if (h.status >= 200)
-        {
-            s->response_header = false;
-            down->body         = h.body;
-            /* A final response also ends an unfinished request body. */
-            hpsStopUpload(s);
-        }
-        if (! (s->http10 && h.status < 200) && ! hpsRewriteHeaderOutput(s, &h, kHpsDownstream))
-            error = 503;
-        if (! error && h.body.kind == kHpsBodyChunked && h.status >= 200)
-        {
-            hpsClearHeader(s, kHpsDownstream);
-            hpsRetainTrailer(s, kHpsDownstream, &h, block, (size_t) n);
-            block = NULL;
-        }
+        /* Informational responses leave the upload and its trailer rules intact. */
+        ok = ++s->informationals <= kHpsInformationalLimit &&
+             (s->http10 || hpsRewriteHeaderOutput(s, h, kHpsDownstream));
     }
-    memoryFree(block);
-    if (error)
+    else if (ok)
+    {
+        hpsStopUpload(s);
+        s->phase = kHpsResponse;
+        ok       = hpsRewriteHeaderOutput(s, h, kHpsDownstream);
+        if (ok)
+            hpsBeginBody(s, h);
+    }
+    hpReleaseHeader(block, (size_t) n);
+    if (! ok)
         hpsFail(s, 502);
     return true;
 }

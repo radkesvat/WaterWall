@@ -1,7 +1,7 @@
 /*
  * Covers: http proxy server parser; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: basicCredentialLimits, parse, framing
+ * Cases: basicCredentialLimits, parse, framing, connectionFields
  * CTest: waterwall.http_proxy_server_parser_unit
  */
 #include "HttpProxyServer/parser.h"
@@ -51,6 +51,54 @@ static void framing(const char *wire, bool decode, const char *expected)
         require(b.kind == kHpsBodyDone && length == 4 && ! memoryCompare(retained, "TAIL", 4), "lost framing tail");
         output[written] = 0;
         require(! stringCompare(output, expected), "streamed bytes changed");
+    }
+}
+
+static void checkTrailer(hps_body_t body, const char *names, bool decode, const char *line, bool allowed)
+{
+    size_t    used;
+    bool      emit;
+    const int result =
+        hpsBodyStep(&body, (const unsigned char *) line, stringLength(line), decode, names, &used, &emit);
+    require(allowed ? result == 1 && used == stringLength(line) && emit == ! decode : result == kHpBodyInvalid, line);
+}
+
+static void connectionFields(void)
+{
+    for (unsigned response = 0; response < 2; ++response)
+    {
+        /* An HTTP/1.0 client receives a decoded response. Its trailers still need validation. */
+        const bool decode = response != 0;
+        char       block[512], rewritten[512];
+        stringNPrintf(block,
+                      sizeof(block),
+                      "%sX-Hop: hidden\r\nConnection: , X-hOP \t, , close,\r\nClose: hidden\r\n"
+                      "Connection: ,\t,\r\nX-Hop-Extra: kept\r\nCoNnEcTiOn: x-More\r\nX-More: hidden\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n",
+                      response ? "HTTP/1.1 200 OK\r\n" : "POST http://a/ HTTP/1.1\r\nHost: a\r\n");
+        hps_header_t h;
+        size_t       n;
+        require(! hpsParseHeader(block, stringLength(block), response != 0, false, &h), "repeated Connection fields");
+        require(hpsRewriteHeader(&h, response != 0, decode, rewritten, sizeof(rewritten), &n) &&
+                    ! strstr(rewritten, "hidden") && strstr(rewritten, "X-Hop-Extra: kept\r\n"),
+                "rewrite ignored a nomination or removed a lookalike");
+
+        hps_body_t body  = h.body;
+        char      *names = hpCopyTrailerNames(&h);
+        memoryZero(block, sizeof(block));
+        memoryZero(&h, sizeof(h));
+        require(stringAsciiCaseEquals(names, "X-Hop,close,X-More"), "retained more than the nominated names");
+        bool emit;
+        require(hpsBodyStep(&body, (const unsigned char *) "0\r\n", 3, decode, names, &n, &emit) == 1, "zero chunk");
+        checkTrailer(body, names, decode, "X-Hop: hidden\r\n", false);
+        checkTrailer(body, names, decode, "x-MORE: hidden\r\n", false);
+        checkTrailer(body, names, decode, "ClOsE: hidden\r\n", false);
+        checkTrailer(body, names, decode, "X-Hop-Extra: kept\r\n", true);
+        checkTrailer(body, names, decode, "X-Ho: kept\r\n", true);
+        hpClearTrailerNames(&names);
+        checkTrailer(body, NULL, decode, "pRoXy-Connection: x\r\n", false);
+        checkTrailer(body, NULL, decode, "Content-Type: x\r\n", false);
+        checkTrailer(body, NULL, decode, "Host: x\r\n", false);
     }
 }
 
@@ -218,18 +266,7 @@ int main(void)
                               "Basic dTpwYWF="};
     for (size_t i = 0; i < ARRAY_SIZE(bad_auth); ++i)
         require(! hpsDecodeBasic(bad_auth[i], user, pass, key), bad_auth[i]);
-    require(! parse("POST http://a/ HTTP/1.1\r\nHost: a\r\nConnection: X-Hop\r\nTransfer-Encoding: chunked\r\n\r\n",
-                    false,
-                    false,
-                    &h,
-                    storage),
-            "chunk trailer context");
-    hps_body_t body = h.body;
-    size_t     used;
-    bool       emit;
-    require(hpsBodyStep(&body, (const unsigned char *) "0\r\n", 3, false, &h, &used, &emit) == 1, "zero chunk");
-    require(hpsBodyStep(&body, (const unsigned char *) "X-Hop: hidden\r\n", 15, false, &h, &used, &emit) == -1,
-            "Connection-nominated trailer escaped filtering");
+    connectionFields();
     require(parse("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n", true, false, &h, storage) != 0,
             "205 carried content");
     require(parse("GET http://a/%zz HTTP/1.1\r\nHost: a\r\n\r\n", false, false, &h, storage) == 400,
@@ -246,7 +283,9 @@ int main(void)
     require(hpsParseHeader(storage, stringLength(storage), false, false, &h) == 431, "field count limit");
     char huge_chunk[kHpsChunkLineLimit + 1];
     memorySet(huge_chunk, '1', sizeof(huge_chunk));
-    body = (hps_body_t) {.kind = kHpsBodyChunked};
+    hps_body_t body = {.kind = kHpsBodyChunked};
+    size_t     used;
+    bool       emit;
     require(hpsBodyStep(&body, (const unsigned char *) huge_chunk, sizeof(huge_chunk), false, NULL, &used, &emit) == -1,
             "chunk line limit");
     body                 = (hps_body_t) {.kind = kHpsBodyChunked};

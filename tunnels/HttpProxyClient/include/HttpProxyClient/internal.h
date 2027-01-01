@@ -14,7 +14,6 @@ sbuf_t  *hpcBuildRequest(tunnel_t *t, line_t *l);
 sbuf_t  *hpcBuffer(line_t *l, size_t n);
 uint64_t hpcNow(line_t *l);
 bool     hpcStartTimer(tunnel_t *t, line_t *l);
-void     hpcReleaseResponseStorage(hpc_lstate_t *ls);
 void     hpcDestroyState(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void           hpcRetryUpload(tunnel_t *t, line_t *l);

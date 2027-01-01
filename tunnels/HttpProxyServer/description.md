@@ -95,9 +95,12 @@ The producer pressure thresholds are three quarters and one half of
 `max-pending-bytes`. A partial header alone keeps its producer eligible
 to deliver the next fragment.
 
-### Authentication and accounting
+For a chunked body, the proxy keeps only the field names listed in the
+message's `Connection` headers for trailer checks. It rejects a trailer
+whose name matches any of them, ignoring ASCII case. The names fit within
+`max-header-bytes` and are released when the body ends or is canceled.
 
-Up to two separately bounded header blocks remain available during chunked bodies so trailer validation also honors Connection-nominated hop-by-hop fields. Each is limited by max-header-bytes and is released when framing completes or the session closes.
+### Authentication and accounting
 
 Choose exactly one mode: `no-auth: true`, local `users`, or `auth-client-node-name`. For either authenticated mode, `no-auth` may be absent or false. Conflicting selectors, even null or invalid selectors, fail startup; an empty local array never enables unauthenticated access.
 
@@ -222,10 +225,11 @@ On service EOF, accepted replies drain toward the client subject to
 receiver pressure. On client Finish, the proxy releases undeliverable
 replies and drains accepted uploads toward the live service.
 
-The parser uses a temporary mutable header copy, bounded by
-`max-header-bytes + 1`. The original bytes remain on the wire line
-until the route is selected. Fallback replays the original request
-before later input and can preserve splice buffers just like CONNECT.
+The parser uses a temporary copy of the header text, limited to
+`max-header-bytes + 1` bytes including the terminator. The proxy wipes
+this copy before starting the selected route. Fallback replays the
+original request bytes ahead of later input and can preserve splice
+buffers just like CONNECT.
 
 ### CONNECT stream handoff
 

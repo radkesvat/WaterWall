@@ -1,18 +1,15 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-/* The HTTP parser mutates a complete header. Only a chunked body still
- * needs that copy for validating connection-nominated trailer fields. */
-static int responseHeader(tunnel_t *t, line_t *l, stream_input_t *stream)
+/* A complete header resets the scan, including after an informational response.
+ * Only the body framing and any Connection nominations survive acceptance. */
+static int responseHeader(const hpc_tstate_t *ts, hpc_lstate_t *ls, stream_input_t *stream)
 {
-    hpc_lstate_t       *ls = lineGetState(l, t);
-    const hpc_tstate_t *ts = tunnelGetState(t);
-    if (! ls->header_started)
-    {
-        ls->header_started = true;
-        ls->header_at      = ls->progress_at;
-    }
-    int length = hpStreamHeader(stream, &ls->header_scanned, ts->max_header, &ls->saved_header);
+    if (ls->header_scanned == 0)
+        ls->header_at = ls->progress_at;
+
+    hp_header_block_t *block;
+    const int          length = hpStreamHeader(stream, &ls->header_scanned, ts->max_header, &block);
     if (length <= 0)
     {
         if (length == -414 || length == -431)
@@ -21,46 +18,41 @@ static int responseHeader(tunnel_t *t, line_t *l, stream_input_t *stream)
         return length;
     }
     streamConsume(stream, (size_t) length);
-    ls->header_started            = false;
-    hp_response_context_t context = ts->connect                           ? kHpResponseToConnect
-                                    : ! stringCompare(ts->method, "HEAD") ? kHpResponseToHead
-                                                                          : kHpResponseOrdinary;
-    if (hpParseResponse(ls->saved_header, (size_t) length, context, &ls->response))
-        return kHpBodyInvalid;
-    if (ls->response.status < 200)
+    const hp_response_context_t context  = ts->connect                           ? kHpResponseToConnect
+                                           : ! stringCompare(ts->method, "HEAD") ? kHpResponseToHead
+                                                                                 : kHpResponseOrdinary;
+    hps_header_t               *response = &block->parsed;
+    int                         result   = length;
+    if (hpParseResponse(block->text, (size_t) length, context, response))
+        result = kHpBodyInvalid;
+    else if (response->status < 200)
     {
-        memoryFree(ls->saved_header);
-        ls->saved_header = NULL;
-        ls->response     = (hps_header_t) {0};
         if (++ls->informational > kHpsInformationalLimit)
         {
             LOGW("HttpProxyClient: informational response limit exceeded");
-            return kHpBodyInvalid;
+            result = kHpBodyInvalid;
         }
-        return length;
     }
-    if (ls->response.status >= 300)
+    else if (response->status >= 300)
     {
-        LOGW("HttpProxyClient: closing connection: proxy rejected request (response_status=%u)", ls->response.status);
-        return kHpBodyInvalid;
+        LOGW("HttpProxyClient: closing connection: proxy rejected request (response_status=%u)", response->status);
+        result = kHpBodyInvalid;
     }
-    ls->accepted = true;
-    ls->body     = ls->response.body;
-    if (ts->connect || ls->body.kind != kHpsBodyChunked)
-        hpcReleaseResponseStorage(ls);
-    if (ts->connect)
+    else
     {
-        tunnelRequireControlInput(t, l, false, false);
-        tunnelStartupOpen(t, l, false);
+        ls->body          = response->body;
+        ls->trailer_names = hpCopyTrailerNames(response);
+        ls->accepted      = true;
     }
-    return length;
+    hpReleaseHeader(block, (size_t) length);
+    return result;
 }
 
 static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool draining)
 {
-    hpc_lstate_t       *ls     = lineGetState(l, t);
-    const hpc_tstate_t *ts     = tunnelGetState(t);
-    stream_input_t     *stream = inputStream(input);
+    hpc_lstate_t       *ls      = lineGetState(l, t);
+    const hpc_tstate_t *ts      = tunnelGetState(t);
+    stream_input_t     *stream  = inputStream(input);
     const sbuf_t       *arrival = streamArrival(stream);
     if (arrival && sbufGetLength(arrival))
         ls->progress_at = hpcNow(l);
@@ -72,12 +64,19 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
             return hpcYield(t, l, false, draining);
         if (! ls->accepted)
         {
-            int length = responseHeader(t, l, stream);
+            const int length = responseHeader(ts, ls, stream);
             if (! length || length == kHpStreamFailed)
                 return kInputReady;
             if (length < 0)
                 goto invalid;
-            if (ls->accepted && ! ts->connect && ls->body.kind == kHpsBodyDone)
+            if (! ls->accepted)
+                continue;
+            if (ts->connect)
+            {
+                tunnelRequireControlInput(t, l, false, false);
+                tunnelStartupOpen(t, l, false);
+            }
+            else if (ls->body.kind == kHpsBodyDone)
                 goto close;
             continue;
         }
@@ -91,7 +90,8 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
         }
         else
         {
-            int result = hpStreamBodyStep(stream, kTunnelPayloadHandoffBytes, &body, true, &ls->response, &used, &emit);
+            int result =
+                hpStreamBodyStep(stream, kTunnelPayloadHandoffBytes, &body, true, ls->trailer_names, &used, &emit);
             if (! result || result == kHpStreamFailed)
                 return kInputReady;
             if (result < 0)

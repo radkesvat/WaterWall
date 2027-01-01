@@ -42,18 +42,11 @@ typedef enum hps_direction_e
     kHpsNoDelivery
 } hps_direction_t;
 
-typedef enum hps_step_e
-{
-    kHpsStepBlocked,
-    kHpsStepNeedInput,
-    kHpsStepProgress,
-    kHpsStepDone
-} hps_step_t;
-
 typedef enum hps_phase_e
 {
     kHpsRequest,
-    kHpsExchange,
+    kHpsAwaitFinal,
+    kHpsResponse,
     kHpsConnect,
     kHpsRelay,
     kHpsFallback,
@@ -62,41 +55,32 @@ typedef enum hps_phase_e
     kHpsAbort
 } hps_phase_t;
 
-/* Parsed trailer names borrow the original header owned by this optional object. */
-typedef struct hps_trailer_owner_s
-{
-    hps_header_t context;
-    char        *storage;
-    size_t       length;
-} hps_trailer_owner_t;
-
-/* Directional data bookkeeping, embedded in the worker-affine session. No independent lifetime. */
+/* A partial upload and an informational response can overlap. */
 typedef struct hps_direction_state_s
 {
-    sbuf_t *output;  /* One generated local or rewritten HTTP header. */
-    size_t  scanned; /* Incomplete metadata remaining at the WW cursor. */
-
-    hps_body_t             body;
-    hps_trailer_owner_t   *trailer; /* Present only while an actual chunked body needs context. */
-    uint64_t               header_at;
+    sbuf_t  *output;  /* One generated local or rewritten HTTP header. */
+    size_t   scanned; /* Incomplete metadata remaining at the WW cursor. */
+    uint64_t header_at;
 } hps_direction_state_t;
 
 /* One exchange or one raw stream on the borrowed normal line. */
 struct hps_session_s
 {
-    tunnel_t              *t;
-    line_t                *line;
-    tunnel_wake_t          timer;
-    hps_direction_state_t  directions[2];
-    hps_phase_t            phase;
-    uint64_t               progress_at;
-    uint64_t               connect_at;
-    unsigned               informationals;
-    bool                   established : 1;
-    bool                   http10 : 1;
-    bool                   head : 1;
-    bool                   response_header : 1;
-    bool                   final_committed : 1;
-    bool                   upload_stopped : 1;
-    bool                   finishing_upload : 1;
+    tunnel_t             *t;
+    line_t               *line;
+    tunnel_wake_t         timer;
+    hps_direction_state_t directions[2];
+    /* The final response ends the upload before taking over the body parser. */
+    hps_body_t  body;
+    char       *trailer_names;
+    hps_phase_t phase;
+    uint64_t    progress_at;
+    uint64_t    connect_at;
+    unsigned    informationals;
+    bool        established : 1;
+    bool        http10 : 1;
+    bool        head : 1;
+    bool        final_committed : 1;
+    bool        upload_stopped : 1;
+    bool        finishing_upload : 1;
 };

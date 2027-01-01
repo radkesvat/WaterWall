@@ -63,13 +63,7 @@ static void requireParsingRetired(void)
     hpc_lstate_t *ls = lineGetState(line, proxy);
     if (! ls->accepted)
         return;
-    require(ls->saved_header == NULL && ls->header_scanned == 0,
-            "accepted CONNECT retained response allocations at callback boundary");
-    require(! ls->response.count && ! ls->response.method && ! ls->response.target && ! ls->response.reason &&
-                ! ls->response.credentials,
-            "CONNECT retained borrowed parsed header pointers");
-    for (unsigned i = 0; i < kHpsFieldLimit; ++i)
-        require(! ls->response.fields[i].name && ! ls->response.fields[i].value, "CONNECT retained a field pointer");
+    require(! ls->trailer_names && ! ls->header_scanned, "accepted CONNECT retained response parsing state");
     require(tunnelWakePending(&ls->timer), "CONNECT parsing retirement canceled the idle/drain timer");
 }
 // A source delivery can be larger than any one outgoing proxy frame.
@@ -918,16 +912,17 @@ static void closedAdmission(void)
 
 static void connectParserRetirement(void)
 {
-    const char *reply  = "HTTP/1.1 103 Early Hints\r\nLink: /hint\r\n\r\n"
-                         "HTTP/1.1 200 Accepted\r\nContent-Length: invalid\r\nX-Reply: yes\r\n\r\nold";
+    const char *reply =
+        "HTTP/1.1 103 Early Hints\r\nLink: /hint\r\n\r\n"
+        "HTTP/1.1 200 Accepted\r\nContent-Length: invalid\r\nConnection: X-Reply\r\nX-Reply: yes\r\n\r\nold";
     size_t      length = stringLength(reply);
     for (size_t split = 1; split < length; ++split)
     {
         openLine(connect_settings);
         hpc_lstate_t *ls = lineGetState(line, proxy);
         hpc_tstate_t *ts = tunnelGetState(proxy);
-        require(! ls->header_scanned && ! ls->saved_header && ts->max_header == 32768,
-                "default CONNECT parsing allocation fixture changed");
+        require(! ls->header_scanned && ! ls->trailer_names && ts->max_header == 32768,
+                "default CONNECT parsing state changed");
         sendText(false, "upload");
         check_connect_retirement = true;
         on_receive               = 1;
@@ -973,6 +968,7 @@ static void connectParserRetirement(void)
         check_connect_retirement = false;
     }
     openLine(connect_settings);
+    require(tunnelGetLineStateSize(proxy) < sizeof(hps_header_t), "client reserves a full HTTP header on every line");
     sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
     check_connect_retirement = true;
     requireParsingRetired();
@@ -990,24 +986,27 @@ static void responseEnd(bool idle)
     testCaseSet(idle ? "proxy response framing at idle timeout" : "proxy response framing at peer EOF");
     static const struct
     {
-        const char *response;
+        const char *response, *prefix;
         bool        truncated;
     } cases[] = {
-        {"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc", true},
-        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc", true},
-        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Ok: yes\r\n", true},
-        {"HTTP/1.1 200 OK\r\n\r\nabc", false},
+        {"HTTP/1.1 103 Early Hints\r\nConnection: X-Hint\r\n\r\n", "", false},
+        {"HTTP/1.1 103 Early Hints\r\n\r\nH", "", true},
+        {"HTTP/1.1 200 OK\r\nConnection: X-End\r\nContent-Length: 6\r\n\r\nabc", "abc", true},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc", "abc", true},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Ok: yes\r\n", "abc", true},
+        {"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc", "abc", false},
     };
     for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
     {
         openLine(get_settings);
         sendText(true, cases[i].response);
-        require(lineIsAlive(line) && ! stringCompare(received, "abc") &&
+        require(lineIsAlive(line) && ! stringCompare(received, cases[i].prefix) &&
                     ! tunnelReceiverPayloadPending(proxy, line, true),
-                "expected an open response with a delivered prefix and no pending upload");
+                "unexpected response prefix or pending upload");
+        hpc_lstate_t *ls = lineGetState(line, proxy);
+        require(! ls->trailer_names, "response retained unnecessary trailer names");
         if (idle)
         {
-            hpc_lstate_t *ls = lineGetState(line, proxy);
             ls->progress_at  = hpcNow(line) - 300000;
             wtimerTestDispatchRepeating(ls->timer.timer);
         }
@@ -1020,10 +1019,45 @@ static void responseEnd(bool idle)
     }
 }
 
+static void responseTrailers(void)
+{
+    testCaseSet("split response trailers after a delivered body");
+    static const struct
+    {
+        const char *trailer;
+        bool        has_names, reject;
+    } cases[] = {
+        {"x-FirST: no\r\n\r\n", true, true},
+        {"X-lATE: no\r\n\r\n", true, true},
+        {"X-Later: ok\r\nX-Firs: ok\r\n\r\n", true, false},
+        {"Content-Type: no\r\n\r\n", false, true},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        openLine(get_settings);
+        sendText(true,
+                 "HTTP/1.1 103 Early Hints\r\nConnection: X-Later\r\n\r\n"
+                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n");
+        if (cases[i].has_names)
+            sendText(true, "Connection: X-First\r\nConnection: X-Other, X-Late\r\n");
+        sendText(true, "\r\n3\r\nabc\r\n0\r\n");
+        sendn(true, cases[i].trailer, 3);
+        require(lineIsAlive(line) && ! stringCompare(received, "abc"), "partial trailer changed body delivery");
+        const hpc_lstate_t *ls = lineGetState(line, proxy);
+        require((ls->trailer_names != NULL) == cases[i].has_names, "wrong trailer names retained across reads");
+        sendText(true, cases[i].trailer + 3);
+        require(! lineIsAlive(line) && line->aborting == cases[i].reject && previous_finishes == ! cases[i].reject &&
+                    finishes == ! cases[i].reject && ! stringCompare(received, "abc"),
+                "split trailer changed the decoded body or closed the exchange incorrectly");
+        closeLine();
+    }
+}
+
 static void framing(void)
 {
     responseEnd(false);
     responseEnd(true);
+    responseTrailers();
     testCaseSet("proxy response framing");
     const char *response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: "
                            "chunked\r\n\r\n3;x=\"y\"\r\nabc\r\n2\r\nde\r\n0\r\nX-Sum: ok\r\n\r\nTAIL";
@@ -1589,12 +1623,26 @@ static void limitsAndTimers(void)
     closeLine();
 
     openLine(get_settings);
-    sendText(true, "HTTP/1.1 200 OK\r\n");
-    hpc_lstate_t *ls = lineGetState(line, proxy);
-    ls->header_at    = hpcNow(line) - 15000;
+    sendText(true, "HTTP/1.1 103 Early Hints\r\n\r\n");
+    hpc_lstate_t  *ls         = lineGetState(line, proxy);
+    wloop_t       *loop       = getWorkerLoop(0);
+    const uint64_t first_byte = hpcNow(line) + 15001;
+    loop->cur_hrtime          = (first_byte - 1) * 1000;
+    sendText(true, "");
     wtimerTestDispatchRepeating(ls->timer.timer);
-    require(! lineIsAlive(line), "header deadline");
+    require(lineIsAlive(line), "completed 103 left a header deadline active");
+    loop->cur_hrtime = first_byte * 1000;
+    sendText(true, "H");
+    loop->cur_hrtime = (first_byte + 14999) * 1000;
+    sendText(true, "T");
+    sendText(true, "");
+    wtimerTestDispatchRepeating(ls->timer.timer);
+    require(lineIsAlive(line), "header timer started before the first final response byte");
+    loop->cur_hrtime = (first_byte + 15000) * 1000;
+    wtimerTestDispatchRepeating(ls->timer.timer);
+    require(! lineIsAlive(line) && line->aborting, "later arrivals extended the partial header deadline");
     closeLine();
+    wloopUpdateTime(loop);
     openLine(connect_settings);
     ls             = lineGetState(line, proxy);
     ls->connect_at = hpcNow(line) - 30000;

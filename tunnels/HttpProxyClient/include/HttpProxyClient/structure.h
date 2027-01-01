@@ -27,15 +27,13 @@ typedef struct
 } hpc_tstate_t;
 struct hpc_lstate_s
 {
-    tunnel_t                   *t;
-    line_t                     *line;
-    tunnel_wake_t               timer;
-    char                       *saved_header;
-    size_t                      header_scanned;
-    hps_header_t                response;
-    hps_body_t                  body;
-    uint64_t                    upload_remaining, progress_at, header_at, connect_at;
-    unsigned                    informational;
-    bool                        header_started : 1;
-    bool                        accepted : 1;
+    tunnel_t     *t;
+    line_t       *line;
+    tunnel_wake_t timer;
+    char         *trailer_names;
+    size_t        header_scanned;
+    hps_body_t    body;
+    uint64_t      upload_remaining, progress_at, header_at, connect_at;
+    unsigned      informational;
+    bool          accepted;
 };

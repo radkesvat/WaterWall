@@ -10,7 +10,7 @@ static void startRoute(hps_session_t *s, tunnel_t *entry)
     s->connect_at = hpsNowMs(s);
     /* Init can reject inline. Even a complete GET can still be waiting
      * for the connection when the proxy finishes its upload. */
-    if (s->phase == kHpsExchange)
+    if (s->phase == kHpsAwaitFinal)
         tunnelSetOpenFailureRole(s->t, s->line, kOpenFailureAnswer);
     tunnelSelectUpstreamInit(s->t, s->line, entry);
     /* Let a rejection during Init win before committing CONNECT. A
@@ -21,34 +21,31 @@ static void startRoute(hps_session_t *s, tunnel_t *entry)
 
 bool hpsProcessRequest(hps_session_t *s)
 {
-    char *block = NULL;
-    int   n     = hpsReadHeader(s, kHpsUpstream, &block);
-    if (! n)
-        return false;
-    if (n < 0)
-    {
-        hpsFail(s, (unsigned) -n);
-        return true;
-    }
+    hp_header_block_t *block;
+    const int          n = hpsReadHeader(s, kHpsUpstream, &block);
+    if (n <= 0)
+        return n < 0;
 
-    hps_tstate_t *ts = hpsSettings(s);
-    hps_header_t h;
-    unsigned     error          = hpsParseHeader(block, (size_t) n, false, false, &h);
-    s->http10                   = h.http10;
+    hps_tstate_t *ts            = hpsSettings(s);
+    hps_header_t *h             = &block->parsed;
+    unsigned      error         = hpsParseHeader(block->text, (size_t) n, false, false, h);
+    s->http10                   = h->http10;
     char          username[256] = {0}, password[256] = {0}, key[512] = {0};
     user_handle_t identity = {0};
     bool          fallback = false;
     if (! error && ts->auth_mode != kHpsAuthNone)
     {
-        hps_auth_result_t result = hpsEvaluateAuth(ts, h.credentials, username, password, key, &identity);
-        fallback                 = ts->fallback && (result == kHpsAuthDenied || result == kHpsAuthUnavailable);
-        if (! fallback && result != kHpsAuthAccepted)
+        hps_auth_result_t result = hpsEvaluateAuth(ts, h->credentials, username, password, key, &identity);
+        if (ts->fallback && (result == kHpsAuthDenied || result == kHpsAuthUnavailable))
+            fallback = true;
+        else if (result != kHpsAuthAccepted)
             error = result == kHpsAuthUnavailable ? 503 : 407;
-        else if (! fallback && lineGetUserAuthCount(s->line) >= kLineMaxUsers)
+        else if (lineGetUserAuthCount(s->line) >= kLineMaxUsers)
             error = 503;
     }
 
-    address_context_t *dest = lineGetDestinationAddressContext(s->line);
+    tunnel_t          *entry = NULL;
+    address_context_t *dest  = lineGetDestinationAddressContext(s->line);
     /* The parser mutates its temporary copy. Keep the original cursor
      * untouched until authentication has selected the branch. */
     if (! fallback)
@@ -59,9 +56,9 @@ bool hpsProcessRequest(hps_session_t *s)
         addresscontextReset(dest);
         addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
         lineMarkFallback(s->line);
-        startRoute(s, ts->fallback);
+        entry = ts->fallback;
     }
-    else if (! error && h.local_options)
+    else if (! error && h->local_options)
     {
         s->phase     = kHpsError; /* Local response and close. */
         char reply[] = "HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, OPTIONS, CONNECT\r\n"
@@ -72,21 +69,16 @@ bool hpsProcessRequest(hps_session_t *s)
     }
     else if (! error)
     {
-        s->phase = h.connect ? kHpsConnect : kHpsExchange;
-        if (! h.connect)
+        s->phase = h->connect ? kHpsConnect : kHpsAwaitFinal;
+        if (! h->connect)
         {
-            s->head                          = h.head;
-            s->response_header               = true;
-            s->directions[kHpsUpstream].body = h.body;
+            s->head = h->head;
             linePreferOrdinaryReadUpstream(s->line);
             linePreferOrdinaryReadDownstream(s->line);
-            if (! hpsRewriteHeaderOutput(s, &h, kHpsUpstream))
+            if (! hpsRewriteHeaderOutput(s, h, kHpsUpstream))
                 error = 503;
-            else if (h.body.kind == kHpsBodyChunked)
-            {
-                hpsRetainTrailer(s, kHpsUpstream, &h, block, (size_t) n);
-                block = NULL;
-            }
+            else
+                hpsBeginBody(s, h);
         }
         if (! error)
         {
@@ -94,23 +86,22 @@ bool hpsProcessRequest(hps_session_t *s)
                 lineAddAuthenticatedCredentials(s->line, username, password);
             else if (ts->auth_mode == kHpsAuthTracked)
                 lineAddUser(s->line, &identity, username, password);
-            if (h.authority.literal)
-                addresscontextSetIp(dest, &h.authority.ip);
+            if (h->authority.literal)
+                addresscontextSetIp(dest, &h->authority.ip);
             else
-                addresscontextDomainSetByString(dest, h.authority.host);
-            addresscontextSetPort(dest, h.authority.port);
+                addresscontextDomainSetByString(dest, h->authority.host);
+            addresscontextSetPort(dest, h->authority.port);
             addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
-            startRoute(s, s->t->next);
+            entry = s->t->next;
         }
     }
-    memoryZero(password, sizeof(password));
-    memoryZero(key, sizeof(key));
-    if (block)
-    {
-        memoryZero(block, (size_t) n);
-        memoryFree(block);
-    }
+    memorySecureZero(username, sizeof(username));
+    memorySecureZero(password, sizeof(password));
+    memorySecureZero(key, sizeof(key));
+    hpReleaseHeader(block, (size_t) n);
     if (error)
         hpsFail(s, error);
+    else if (entry)
+        startRoute(s, entry);
     return true;
 }

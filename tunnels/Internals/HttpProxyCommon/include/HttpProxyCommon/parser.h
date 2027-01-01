@@ -70,15 +70,28 @@ typedef struct hps_header_s
     bool            has_max_forwards : 1;
 } hps_header_t;
 
+/* One temporary allocation per complete header. The parsed view borrows
+ * text until the caller has finished rewriting or accepting the header. */
+typedef struct hp_header_block_s
+{
+    hps_header_t parsed;
+    char         text[];
+} hp_header_block_t;
+
 bool hpsAuthority(const char *text, size_t len, bool explicit_port, hps_authority_t *out);
 /* 0 means valid; otherwise an HTTP refusal status. */
 unsigned hpsParseHeader(char *block, size_t len, bool response, bool response_to_head, hps_header_t *out);
-/* Consume one validated streaming slice; emit=false discards chunk framing for HTTP/1.0. */
-int hpsBodyStep(hps_body_t *body, const unsigned char *data, size_t len, bool decode, const hps_header_t *header,
+
+/* Only an effective chunked body with Connection nominations needs a copy.
+ * The owner keeps it separate from the body cursor staged for a pending write. */
+WW_MUST_USE char *hpCopyTrailerNames(const hps_header_t *header);
+void              hpClearTrailerNames(char **names);
+
+/* Borrow trailer_names for one step. With decode, discard chunk framing
+ * but still validate every trailer, including the fixed prohibitions. */
+int hpsBodyStep(hps_body_t *body, const unsigned char *data, size_t len, bool decode, const char *trailer_names,
                 size_t *consumed, bool *emit);
 
-/* Pure field helpers shared by framing and server rewriting. */
-bool hpAsciiEqual(const char *a, const char *b);
 bool hpHeaderIsHop(const hps_header_t *header, const char *name);
 
 /* Client admission is HTTP/1.1 only; the server entry retains HTTP/1.0. */
@@ -91,9 +104,10 @@ typedef enum hp_response_context_e
 unsigned hpParseResponse(char *block, size_t len, hp_response_context_t context, hps_header_t *out);
 
 /* Find the next complete header in the delivered bytes. Keep only the
- * scan offset across calls. A positive result transfers a mutable,
- * NUL-terminated parser copy. The original stays at the cursor until
- * the caller chooses between rewriting, consuming and raw fallback.
+ * scan offset across calls. A positive result transfers a block with
+ * NUL-terminated text. Release it using the returned byte count.
+ * The original stays at the cursor until the caller chooses between
+ * rewriting, consuming and raw fallback.
  * Zero needs another fragment, a negative HTTP status is a size refusal,
  * and kHpStreamFailed means WW has already failed the line. */
 enum
@@ -101,10 +115,11 @@ enum
     kHpStreamFailed = -2,
     kHpBodyInvalid  = -1
 };
-int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, char **block);
+int  hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, hp_header_block_t **block);
+void hpReleaseHeader(hp_header_block_t *block, size_t length);
 
 /* As hpsBodyStep, with the same unadvanced cursor and a bounded prefix.
  * A failed peek returns kHpStreamFailed. A successful body step can leave
  * pipe-backed data opaque until the caller consumes or transfers it. */
-int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const hps_header_t *header,
+int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const char *trailer_names,
                      size_t *used, bool *emit);

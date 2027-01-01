@@ -13,6 +13,11 @@ enum
     kHpsWriteWait = kNotifyGateOpen | kNotifyPressure
 };
 
+static bool isHttpExchange(const hps_session_t *s)
+{
+    return s->phase == kHpsAwaitFinal || s->phase == kHpsResponse;
+}
+
 bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
 {
     hps_direction_state_t *dir          = &s->directions[d];
@@ -23,7 +28,7 @@ bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
     /* A body or a raw suffix can require many handoffs. Wait for the
      * actual receiver. A generated control can enter behind a parked
      * payload, and a final upload crosses advisory pressure. */
-    const bool data  = ! dir->output && (s->phase == kHpsExchange || s->phase == kHpsRelay || s->phase == kHpsFallback);
+    const bool data  = ! dir->output && (isHttpExchange(s) || s->phase == kHpsRelay || s->phase == kHpsFallback);
     const bool drain = tunnelFinishIsDeferred(s->t, s->line);
     if (data && ! final_upload)
     {
@@ -51,6 +56,12 @@ static void cancelDirection(hps_session_t *s, hps_direction_t d)
  * exchange. Never parse them or forward them as part of this body. */
 void hpsStopUpload(hps_session_t *s)
 {
+    /* Backend Finish can also arrive while a response is still draining. */
+    if (s->phase == kHpsAwaitFinal)
+    {
+        hpClearTrailerNames(&s->trailer_names);
+        s->body = (hps_body_t) {0};
+    }
     s->upload_stopped = true;
     tunnelDiscardInput(s->t, s->line, true);
     cancelDirection(s, kHpsUpstream);
@@ -76,6 +87,7 @@ void hpsFail(hps_session_t *s, unsigned status)
                                                                                                          : kHpsClosed;
         return;
     }
+    hpClearTrailerNames(&s->trailer_names);
     if (s->finishing_upload || s->final_committed)
     {
         s->phase = kHpsAbort;
@@ -86,9 +98,8 @@ void hpsFail(hps_session_t *s, unsigned status)
         s->phase = kHpsClosed;
         return;
     }
-    s->phase           = kHpsError;
-    s->response_header = false;
-    s->connect_at      = 0;
+    s->phase      = kHpsError;
+    s->connect_at = 0;
     hpsStopUpload(s);
     cancelDirection(s, kHpsDownstream);
     tunnelDiscardInput(s->t, s->line, false);
@@ -193,7 +204,7 @@ static bool flush(hps_session_t *s, hps_direction_t d)
         return false;
     sbuf_t *b   = dir->output;
     dir->output = NULL;
-    if (d == kHpsDownstream && ! s->response_header)
+    if (d == kHpsDownstream && s->phase != kHpsAwaitFinal)
     {
         /* Submission commits the final reply even if WW queues it. */
         s->final_committed = true;
@@ -228,29 +239,17 @@ static bool relay(hps_session_t *s, hps_direction_t d)
 
 static bool exchange(hps_session_t *s, hps_direction_t d)
 {
-    hps_direction_state_t *dir = &s->directions[d];
-    if (dir->output)
+    if (s->directions[d].output)
         return flush(s, d);
-    if (d == kHpsDownstream && s->response_header)
+    if (d == kHpsDownstream && s->phase == kHpsAwaitFinal)
         return hpsProcessResponse(s);
-    if (d == kHpsUpstream && s->upload_stopped)
-        return false;
-    switch (hpsProcessBody(s, d))
-    {
-    case kHpsStepDone:
-        if (d == kHpsUpstream)
-            hpsStopUpload(s);
-        else
-            s->phase = kHpsClosed;
-        return true;
-    case kHpsStepProgress:
-        return true;
-    case kHpsStepNeedInput:
-    case kHpsStepBlocked:
-        return false;
-    }
-    assert(false);
-    return false;
+    if (s->body.kind != kHpsBodyDone)
+        return hpsProcessBody(s, d);
+    if (d == kHpsUpstream)
+        hpsStopUpload(s);
+    else
+        s->phase = kHpsClosed;
+    return true;
 }
 
 static bool connectReply(hps_session_t *s)
@@ -287,8 +286,11 @@ static bool step(hps_session_t *s)
     case kHpsFallback:
     case kHpsRelay:
         return relay(s, kHpsDownstream) || relay(s, kHpsUpstream);
-    case kHpsExchange:
-        return (! s->finishing_upload && exchange(s, kHpsDownstream)) || exchange(s, kHpsUpstream);
+    case kHpsAwaitFinal:
+        return (! s->finishing_upload && exchange(s, kHpsDownstream)) ||
+               (! s->upload_stopped && exchange(s, kHpsUpstream));
+    case kHpsResponse:
+        return exchange(s, kHpsDownstream);
     case kHpsError:
         if (flush(s, kHpsDownstream))
             s->phase = kHpsClosed;
@@ -318,22 +320,20 @@ static void hpsPump(hps_session_t *s)
 
 static void finishPending(hps_session_t *s)
 {
-    hps_direction_t        d   = s->finishing_upload ? kHpsUpstream : kHpsDownstream;
-    hps_direction_state_t *dir = &s->directions[d];
     if (tunnelNotifyPending(s->t, s->line, true, kNotifyTurn) ||
         tunnelNotifyPending(s->t, s->line, s->finishing_upload, kHpsWriteWait) ||
         tunnelRetryPending(s->t, s->line, s->finishing_upload))
         return;
-    if (! s->finishing_upload && retained(s, d) && ! hpsCanWrite(s, d))
+    if (! s->finishing_upload && retained(s, kHpsDownstream) && ! hpsCanWrite(s, kHpsDownstream))
         return;
-    if (s->phase == kHpsExchange)
+    if (isHttpExchange(s))
     {
         if (s->finishing_upload)
         {
             if (! s->upload_stopped)
                 s->phase = kHpsAbort;
         }
-        else if (s->response_header || dir->body.kind != kHpsBodyEof)
+        else if (s->phase == kHpsAwaitFinal || s->body.kind != kHpsBodyEof)
         {
             hpsFail(s, 502);
             hpsPump(s);
@@ -411,7 +411,7 @@ void hpsFinish(hps_session_t *s, hps_direction_t d)
             return;
         /* Keep a local error already waiting for client credit. hpsFail
          * also refuses to append a second final response. */
-        if (s->phase == kHpsConnect || (s->phase == kHpsExchange && failure != kLineFailureNone))
+        if (s->phase == kHpsConnect || (isHttpExchange(s) && failure != kLineFailureNone))
             hpsFail(s, failure == kLineFailureConnectTimeout ? 504 : 502);
         else
             hpsStopUpload(s);

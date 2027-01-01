@@ -61,11 +61,10 @@ static bool extraHeaders(hpc_tstate_t *ts, const cJSON *headers)
         for (const unsigned char *p = (const unsigned char *) f->valuestring; *p; ++p)
             if ((*p < 32 && *p != '\t') || *p == 127)
                 return false;
-        for (size_t i = 0; i < ARRAY_SIZE(owned); ++i)
-            if (hpAsciiEqual(f->string, owned[i]))
-                return false;
+        if (stringAsciiCaseEqualsAny(f->string, owned, ARRAY_SIZE(owned)))
+            return false;
         for (const cJSON *o = f->next; o; o = o->next)
-            if (hpAsciiEqual(f->string, o->string))
+            if (stringAsciiCaseEquals(f->string, o->string))
                 return false;
         size_t name_length = stringLength(f->string), value_length = stringLength(f->valuestring);
         if (name_length > ts->max_header - 4 || value_length > ts->max_header - 4 - name_length)

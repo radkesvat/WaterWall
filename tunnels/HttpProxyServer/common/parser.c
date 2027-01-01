@@ -45,12 +45,12 @@ bool hpsRewriteHeader(const hps_header_t *h, bool response, bool client_http10, 
     for (unsigned i = 0; i < h->count; ++i)
     {
         const hps_field_t *f = &h->fields[i];
-        if (hpHeaderIsHop(h, f->name) ||
-            (! response && (hpAsciiEqual(f->name, "Host") || (h->http10 && hpAsciiEqual(f->name, "Expect")))))
+        if (hpHeaderIsHop(h, f->name) || (! response && (stringAsciiCaseEquals(f->name, "Host") ||
+                                                         (h->http10 && stringAsciiCaseEquals(f->name, "Expect")))))
             continue;
         ADD(f->name);
         ADD(": ");
-        if (! response && h->options && hpAsciiEqual(f->name, "Max-Forwards"))
+        if (! response && h->options && stringAsciiCaseEquals(f->name, "Max-Forwards"))
         {
             stringNPrintf(num, sizeof(num), "%llu", (unsigned long long) (h->max_forwards - 1));
             ADD(num);
@@ -82,7 +82,7 @@ bool hpsDecodeBasic(const char *value, char username[256], char password[256], c
     char scheme[6];
     memoryCopy(scheme, value, 5);
     scheme[5] = 0;
-    if (! hpAsciiEqual(scheme, "Basic") || value[5] != ' ')
+    if (! stringAsciiCaseEquals(scheme, "Basic") || value[5] != ' ')
         return false;
     value += 6;
     while (*value == ' ')
