@@ -51,16 +51,16 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onRetryDownstream  = muxReactiveDrain;
+    t->onRetryDownstream       = muxReactiveDrain;
     t->required_input_upstream = kMuxMaxDataFrameLength;
-    t->onProtocolProgress = muxProtocolProgress;
-    t->onLineCleanup = muxserverCleanup;
-    t->fnInitU    = &muxserverTunnelUpstreamInit;
-    t->fnFinishU  = &muxserverTunnelUpstreamFinish;
-    t->fnPayloadU    = &muxserverTunnelUpstreamPayload;
-    t->fnEstD     = &muxserverTunnelDownstreamEst;
-    t->fnFinishD  = &muxserverTunnelDownstreamFinish;
-    t->fnPayloadD    = &muxserverTunnelDownstreamPayload;
+    t->onProtocolProgress      = muxProtocolProgress;
+    t->onLineCleanup           = muxserverCleanup;
+    t->fnInitU                 = muxserverTunnelUpstreamInit;
+    t->fnFinishU               = muxParentFinish;
+    t->fnPayloadU              = muxParentPayload;
+    t->fnEstD                  = muxserverTunnelDownstreamEst;
+    t->fnFinishD               = muxChildFinish;
+    t->fnPayloadD              = muxChildPayload;
 
     t->onWorkerQuiesce = &muxserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &muxserverTunnelOnWorkerStop;
@@ -191,9 +191,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
         muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
-        bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
-                         (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+        muxDetachedInit(&ts->worker_states[wid].credit.detached, &ts->limits, &ts->memory_budget);
     }
 
     atomicStoreRelaxed(&ts->live_children_count, 0);

@@ -313,9 +313,8 @@ static void testCidIndexesAndRejectionBucket(void)
         server_children[i].connection_id = (i * 65537U) + 17U;
         muxIndexChild(&server_parent, &server_children[i]);
     }
-    require(server_parent.children_count == kChildren &&
-                mux_child_map_t_size(&server_parent_state.child_map) == kChildren,
-            "server map/list/count join invariant failed");
+    require(muxChildCount(&server_parent) == kChildren && server_parent.child_next == &server_children[kChildren - 1],
+            "server CID index or sibling head missing after insertion");
     for (uint32_t i = 0; i < kChildren; ++i)
     {
         require(muxFindChildByConnectionId(&server_parent, server_children[i].connection_id) == &server_children[i],
@@ -329,9 +328,8 @@ static void testCidIndexesAndRejectionBucket(void)
     {
         muxLeaveConnection(&server_children[i]);
     }
-    require(server_parent.children_count == 0 && server_parent.child_next == NULL &&
-                mux_child_map_t_size(&server_parent_state.child_map) == 0,
-            "server arbitrary removals broke map/list/count agreement");
+    require(muxChildCount(&server_parent) == 0 && server_parent.child_next == NULL,
+            "server retained a child after all removals");
 
     server_parent_state.rejection_bucket.tokens = kMuxServerRejectedOpenBurst;
     for (unsigned int i = 0; i < kMuxServerRejectedOpenBurst; ++i)

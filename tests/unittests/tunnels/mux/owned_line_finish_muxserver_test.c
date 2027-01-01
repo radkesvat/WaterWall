@@ -89,8 +89,6 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
     ts->initial_child_idle_timeout_ms     = 60000;
     ts->active_child_idle_timeout_ms      = 60000;
     ts->workers_count                     = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     muxserverTestBind(fixture->mux);
     fixture->next->fnInitU = requireOpenEndpoint;
@@ -154,7 +152,7 @@ static void caseInternalOwnerFinishKillsChildOnly(void)
     fixtureSetup(&fixture);
 
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    twfRequireEqualU32(parent_ls->children_count, 1, "the fixture must start with one attached child");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "the fixture must start with one attached child");
 
     // The child's next side finished us, so this is the owner reacting to a real
     // downstream Finish.
@@ -175,10 +173,10 @@ static void caseInternalOwnerFinishKillsChildOnly(void)
     // and no longer counting the child.
     twfRequire(lineIsAlive(fixture.parent_l), "the borrowed parent line must survive an owned child's close");
     twfRequire(parent_ls->l == fixture.parent_l, "the borrowed parent's line state must survive");
-    twfRequireEqualU32(parent_ls->children_count, 0, "the closed child must be unlinked from its parent");
+    twfRequireEqualU32(muxChildCount(parent_ls), 0, "the closed child must be unlinked from its parent");
     twfRequire(parent_ls->child_next == NULL, "the closed child must be unlinked from the sibling list");
 
-    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelDownstreamFinish");
+    twfRequireOwnedLineReclaimed(fixture.child_l, "muxChildFinish");
     fixtureTeardown(&fixture);
 }
 
@@ -198,8 +196,7 @@ static void caseParentFinishKillsOwnedChildren(void)
     lineRef(fixture.child_l);
     tunnelCloseFrom(fixture.prev, fixture.parent_l);
 
-    twfRequire(! lineIsAlive(fixture.child_l),
-               "muxserverTunnelUpstreamFinish returned with an owned child line still alive");
+    twfRequire(! lineIsAlive(fixture.child_l), "muxParentFinish returned with an owned child line still alive");
     twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "the closed child's line state must be destroyed");
 
     // The parent's prev finished us, so the child's still-open next side is the
@@ -210,7 +207,7 @@ static void caseParentFinishKillsOwnedChildren(void)
     twfRequire(! lineIsAlive(fixture.parent_l), "the carrier survived its owner and borrower");
     twfRequireLineStateZeroed(fixture.parent_l, fixture.mux, "the parent's own line state must still be destroyed");
 
-    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelUpstreamFinish");
+    twfRequireOwnedLineReclaimed(fixture.child_l, "muxParentFinish");
 
     fixtureTeardown(&fixture);
 }

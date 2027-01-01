@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 178
+EXPECTED_TOTAL_ABORTS = 179
 
 
 # ---------------------------------------------------------------------------
@@ -184,12 +184,18 @@ MANIFEST = [
      "shared helper invariant: Mux local hold registry count integrity"),
     ("tunnels/Internals/MuxCommon/src/mux_wire.c", "muxRequirePadding", 1, "LOGF",
      "shared helper invariant: Mux header fits advertised padding"),
+    ("tunnels/Internals/MuxCommon/src/credit/detached.c", "muxDetachedCheck", 1, "LOGF",
+     "shutdown invariant: Credit Mux worker queues and blocked quotas must settle"),
+    ("tunnels/Internals/MuxCommon/src/credit/detached.c", "releaseBlockedQuota", 1, "LOGF",
+     "runtime accounting invariant: Credit Mux blocked child quota underflow"),
+    ("tunnels/Internals/MuxCommon/src/credit/detached.c", "detachCreditChild", 1, "LOGF",
+     "runtime accounting invariant: Credit Mux packed queue transfer must fit the worker budget"),
     ("tunnels/Internals/MuxCommon/src/mux_line.c", "muxDestroyLine", 5, "LOGF",
      "shared helper invariant: Mux links, ownership, CID map and retained queue accounting"),
     ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: MuxClient parent inventory"),
-    ("tunnels/MuxServer/common/line_state.c", "muxserverLinestateDestroy", 2, "LOGF",
-     "helper/line-state invariant: MuxServer detached registry and idle table"),
+    ("tunnels/MuxServer/common/line_state.c", "muxserverLinestateDestroy", 1, "LOGF",
+     "helper/line-state invariant: MuxServer child idle table"),
     ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorGetSingleProtocolNumber", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers default enum"),
     ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorResolveSourceAddress", 1, "LOGF",
@@ -266,7 +272,7 @@ MANIFEST = [
      "a reserved response suffix must fit back in its FIFO"),
     ("tunnels/IpManipulator/common/flow_table.c", "flowtableAbortStructuralCorruption", 1, "LOGF",
      "runtime table invariant: IpManipulator heap or bucket corruption before unsafe mutation"),
-    ("tunnels/Internals/MuxCommon/src/mux_line.c", "muxLeaveConnection", 3, "LOGF",
+    ("tunnels/Internals/MuxCommon/src/mux_line.c", "muxLeaveConnection", 2, "LOGF",
      "runtime link invariant: Mux child unlink would rewire invalid state"),
     ("tunnels/ConnectionToPackets/downstream/payload.c", "ctpTunnelDownstreamPayload", 1, "LOGF",
      "runtime packet-line invariant: packet input must use the chain-owned packet line"),
@@ -421,8 +427,7 @@ EXCLUSIONS = [
     # close only the affected line. Every one of them is pinned at zero calls to
     # all three process APIs.
     # ------------------------------------------------------------------
-    # Pin the shared frame writer, Reactive Mux batch encoder, and each
-    # endpoint's dispatch and encoding failure paths.
+    # Pin shared Mux entry points, the frame writer and the Reactive batch encoder.
     ("tunnels/Internals/MuxCommon/src/reactive/encode.c", "muxEncodeBatch",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
@@ -431,18 +436,18 @@ EXCLUSIONS = [
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
      "Category-C: Mux frame encoder must not police payload size fatally"),
-    ("tunnels/MuxClient/upstream/payload.c", "muxclientTunnelUpstreamPayload",
+    ("tunnels/Internals/MuxCommon/src/mux_flow.c", "muxChildPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
-     "Category-C: MuxClient payload entry delegates local child closure"),
+     "Category-C: both Mux child writers delegate local closure"),
     ("tunnels/Internals/MuxCommon/src/mux_wire.c", "muxEncodeDataFrame",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
      "Category-C: a fitting Mux frame has no process-level failure path"),
-    ("tunnels/MuxServer/downstream/payload.c", "muxserverTunnelDownstreamPayload",
+    ("tunnels/Internals/MuxCommon/src/mux_flow.c", "muxParentPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
-     "Category-C: MuxServer payload entry delegates local child closure"),
+     "Category-C: both Mux parent readers delegate local closure"),
     ("tunnels/Internals/MuxCommon/src/reactive/output.c", "muxReactiveSend",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),

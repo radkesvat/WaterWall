@@ -291,7 +291,7 @@ void muxReactiveCloseChild(mux_line_t *child)
     muxLeaveConnection(child);
     endChild(t, child->l, muxToCarrierUpstream(parent));
     muxReactiveWakeWriter(parent);
-    if (muxParentActive(t, carrier) && ! parent->children_count && parent->role->idle)
+    if (muxParentActive(t, carrier) && ! muxChildCount(parent) && parent->role->idle)
         parent->role->idle(t, carrier);
 }
 

@@ -120,8 +120,6 @@ static void fixtureSetup(muxserver_fixture_t *fixture, uint32_t capture_capacity
     ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
     ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     frameStart(fixture, kTestChildCid);
 }
@@ -378,7 +376,7 @@ static void casePerParentAdmissionRejectsWithClose(bool blocked)
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
     twfRequire(lineIsAlive(fixture.parent_l), "resource rejection closed the healthy borrowed parent");
     twfRequire(lineIsAlive(fixture.child_l), "resource rejection closed an admitted sibling");
-    twfRequireEqualU32(parent_ls->children_count, 1, "resource rejection allocated or removed a child");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "resource rejection allocated or removed a child");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "resource rejection did not emit exactly one Close frame");
     twfRequireEqualU32(fixture.trace.next_init, 0, "resource rejection initialized a temporary child");
 

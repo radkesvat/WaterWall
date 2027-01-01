@@ -803,7 +803,7 @@ static void caseWriterSiblingDeath(bool detach_only)
     for (unsigned i = 0; i < 2; ++i)
         pqWaitForProduction(pqReleaseVictims[i], pqKillLaterWaiters);
     pqReleaseParent(&f);
-    twfRequire(pqRetries == 1 && parent->children_count == 1 && parent->parent_state->local_holds.count == 0 &&
+    twfRequire(pqRetries == 1 && muxChildCount(parent) == 1 && parent->parent_state->local_holds.count == 0 &&
                    muxOutputCharge(pqOutput(&f)) == 0,
                "sibling removal left registry, buffer, or callback ownership");
 #ifdef MUX_OUTPUT_CLIENT
@@ -851,7 +851,7 @@ static void caseHeldWriterDeath(bool parent_death)
     if (! parent_death)
     {
         pq_state_t *parent = lineGetState(f.parent_l, f.mux);
-        twfRequire(parent->parent_state->local_holds.count == 0 && parent->children_count == 0,
+        twfRequire(parent->parent_state->local_holds.count == 0 && muxChildCount(parent) == 0,
                    "writer close retained membership");
         pqReleaseParent(&f);
     }
@@ -985,7 +985,7 @@ static void caseParentGateMutation(void)
     muxTestSettle();
     twfRequire(pqHeld(f.child_l) && ! pqHeld(victim), "writer hold leaked to its idle sibling");
     pqFinish(f.mux, victim);
-    twfRequire(parent->children_count == 1, "sibling did not retire cleanly during pressure");
+    twfRequire(muxChildCount(parent) == 1, "sibling did not retire cleanly during pressure");
     pqWaitForProduction(f.child_l, pqRefillParent);
     pqWaitForProduction(pqJoinThrottled(&f, parent, 101), pqRefillParent);
     pqReleaseParent(&f);
@@ -2939,7 +2939,7 @@ static void caseChildCloseDefersReturnedInput(pq_returned_input_t input)
     twfRequire(! lineIsAlive(sibling), "the returned peer Close did not settle the sibling");
     twfRequireLineStateZeroed(sibling, f.mux, "the peer-closed sibling retained Mux state");
     twfRequire(! lineIsAlive(related), "the related child did not complete its own Finish");
-    twfRequire(lineIsAlive(f.parent_l) && parent->children_count == 0,
+    twfRequire(lineIsAlive(f.parent_l) && muxChildCount(parent) == 0,
                "the returned peer Close affected the parent or retained a child");
 #ifdef MUX_OUTPUT_CLIENT
     twfRequireEqualU32(f.trace.prev_finish, 1, "the returned peer Close lost or duplicated sibling Finish");

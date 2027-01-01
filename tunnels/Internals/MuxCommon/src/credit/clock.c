@@ -150,6 +150,7 @@ void muxCreditUnlink(mux_credit_parent_t *p)
 
 void muxCreditQuiesce(mux_credit_worker_t *worker)
 {
+    muxDeferredClosesQuiesce(&worker->detached.closes);
     wtimerDeleteAndClear(&worker->timer);
     worker->deadline = 0;
     // Keep parent ownership intact for the independent client and server drains.

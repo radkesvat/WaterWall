@@ -4,6 +4,8 @@
  * The application owns the observed child lines through final retirement.
  */
 
+#include "MuxCommon/credit/packed.h"
+
 static void creditClientReply(muxclient_capacity_fixture_t *f, line_t *parent, uint32_t slots)
 {
     const mux_credit_params_t offer = {.slots  = slots,
@@ -52,7 +54,7 @@ static void caseCreditPendingSelection(uint8_t mode, bool retire_health)
     twfRequireLineStateZeroed(child, f.mux, "Credit Mux kept a borrowed application for terminal work");
     discard wloopProcessEvents(f.env.loop, 1);
     discard wloopProcessEvents(f.env.loop, 1);
-    twfRequire(lineIsAlive(carrier) && parent->children_count == 0 && muxCreditCount(parent->parent_state->credit) == 1,
+    twfRequire(lineIsAlive(carrier) && muxChildCount(parent) == 0 && muxCreditCount(parent->parent_state->credit) == 1,
                "closing session vanished before peer confirmation");
     if (mode == kConcurrencyModeTimer)
     {
@@ -109,7 +111,7 @@ static void caseCreditSmallerPeer(void)
     creditClientReply(&f, carrier, 1);
     discard wloopProcessEvents(f.env.loop, 1);
     twfRequire(lineIsAlive(a) != lineIsAlive(b) && (lineIsAlive(a) ? b : a)->aborting && ! f.trace.prev_finish &&
-                   parent->children_count == 1 && muxCreditCount(parent->parent_state->credit) == 1 &&
+                   muxChildCount(parent) == 1 && muxCreditCount(parent->parent_state->credit) == 1 &&
                    f.trace.next_payload_bytes == kMuxCreditPrefaceLength + 2 * kMuxFrameLength + 4,
                "excess pending attachment leaked into the wire or was not settled exactly once");
     lineUnref(carrier);
@@ -140,13 +142,23 @@ static void creditClientSendInEst(tunnel_t *prev, line_t *child)
     healthSend(g_client_fixture, child);
 }
 
-static void caseCreditEarlyPause(void)
+static void caseCreditEarlyPause(bool lose_parent)
 {
-    twfSetCase("a Pause during parent selection covers a synchronous reply to the first Est write");
+    twfSetCase(lose_parent ? "Credit Mux rejects a paused reply at the exact detached charge limit"
+                           : "a Pause during parent selection covers a synchronous reply to the first Est write");
     muxclient_capacity_fixture_t f;
     fixtureSetup(&f, kConcurrencyModeFixedConnectionsCount, 1);
-    muxclient_tstate_t *ts    = tunnelGetState(f.mux);
-    ts->flow_control          = kMuxCredit;
+    muxclient_tstate_t *ts = tunnelGetState(f.mux);
+    ts->flow_control       = kMuxCredit;
+    if (lose_parent)
+    {
+        size_t charge;
+        twfRequire(muxPackedCharge(kMuxPackedBlockBytes, bufferpoolGetLargeBufferPadding(f.env.pool), &charge) &&
+                       charge <= UINT32_MAX,
+                   "cannot represent one packed block");
+        ts->limits.detached_buffer_limit = (uint32_t) charge;
+        ts->limits.detached_child_limit  = 0;
+    }
     f.next->fnPayloadU        = creditClientPauseDuringSelection;
     f.prev->fnEstD            = creditClientSendInEst;
     line_t             *child = fixtureOpenChild(&f);
@@ -154,9 +166,21 @@ static void caseCreditEarlyPause(void)
     twfRequire(lineIsAlive(child) && f.trace.prev_est == 1 && f.trace.prev_payload == 0 &&
                    tunnelConsumerPaused(f.mux, child, false) && bufferqueueGetLength(&state->packed) == 1,
                "synchronous DATA bypassed a Pause received during selection");
-    tunnelReleaseInput(f.prev, child, false);
-    muxTestSettle();
-    twfRequire(f.trace.prev_payload_bytes == 1 && bufferqueueGetLength(&state->packed) == 0,
-               "Resume did not settle the paused early reply");
+    if (lose_parent)
+    {
+        twfRequire(bufferqueueGetCharge(&state->packed) == ts->limits.detached_buffer_limit,
+                   "the paused reply did not reach the exact detached charge limit");
+        tunnelCloseFrom(f.next, state->parent->l);
+        muxTestSettle();
+        twfRequire(! lineIsAlive(child) && child->aborting && ! f.trace.prev_payload && ! f.trace.prev_finish,
+                   "the detached charge limit admitted or cleanly closed the blocked reply");
+    }
+    else
+    {
+        tunnelReleaseInput(f.prev, child, false);
+        muxTestSettle();
+        twfRequire(f.trace.prev_payload_bytes == 1 && bufferqueueGetLength(&state->packed) == 0,
+                   "Resume did not settle the paused early reply");
+    }
     fixtureTeardown(&f);
 }

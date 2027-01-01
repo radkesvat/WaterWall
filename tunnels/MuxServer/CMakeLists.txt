@@ -8,12 +8,7 @@ add_library(MuxServer STATIC
                     common/line_state.c
                     common/open.c
                     upstream/init.c
-                    upstream/fin.c
-                    upstream/payload.c
                     downstream/est.c
-                    downstream/fin.c
-                    downstream/payload.c
-  
 )
 
 target_include_directories(MuxServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

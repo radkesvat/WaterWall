@@ -118,6 +118,7 @@ static void fixtureSetup(muxclient_fixture_t *fixture, uint32_t capture_capacity
     muxclient_tstate_t *ts            = tunnelGetState(fixture->mux);
     ts->concurrency_mode              = kConcurrencyModeCounter;
     ts->concurrency_capacity          = 1024;
+    ts->limits.max_children                  = kMuxDefaultMaxChildrenPerParent;
     ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
     ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
     ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
@@ -127,10 +128,6 @@ static void fixtureSetup(muxclient_fixture_t *fixture, uint32_t capture_capacity
     ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
     ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 
     frameStart(fixture, kTestChildCid);
 }

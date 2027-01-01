@@ -16,22 +16,7 @@ void muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
             LOGF("MuxServer: destroy observed live Credit Mux parents or pending deadlines on worker %u", wid);
             abortProgramNow(1);
         }
-        muxserver_detached_registry_t *registry     = &worker_state->detached_registry;
-        const buffer_budget_cost_t     retained     = bufferbudgetGetUsage(&registry->queue_budget);
-        if (UNLIKELY(registry->head != NULL || registry->count != 0 || retained.bytes != 0 || retained.charge != 0 ||
-                     registry->blocked_count != 0 || registry->blocked_charge != 0))
-        {
-            LOGF("MuxServer: destroy observed a nonempty detached registry on worker %u", wid);
-            abortProgramNow(1);
-        }
-        const buffer_budget_cost_t pending = bufferbudgetGetUsage(&worker_state->pending_close_budget);
-        if (UNLIKELY(worker_state->deferred_closes.head != NULL ||
-                     wloopDeferPending(&worker_state->deferred_closes.wakeup) || pending.bytes != 0 ||
-                     pending.charge != 0))
-        {
-            LOGF("MuxServer: destroy observed deferred close work on worker %u", wid);
-            abortProgramNow(1);
-        }
+        muxDetachedCheck(&worker_state->credit.detached);
         if (UNLIKELY(worker_state->child_idle_table != NULL))
         {
             LOGF("MuxServer: destroy observed an undestroyed child idle table on worker %u", wid);

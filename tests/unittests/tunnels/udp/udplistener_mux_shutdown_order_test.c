@@ -50,7 +50,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
 
     mux->onLineCleanup = muxclientCleanup;
     mux->fnInitU       = muxclientTunnelUpstreamInit;
-    mux->fnFinishU     = muxclientTunnelUpstreamFinish;
+    mux->fnFinishU     = muxChildFinish;
     tunnelBind(udp, mux);
     tunnelBind(mux, next);
 
@@ -61,6 +61,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     ts->concurrency_mode              = mode;
     ts->concurrency_capacity          = 16;
     ts->concurrency_duration          = UINT32_MAX;
+    ts->limits.max_children                  = kMuxDefaultMaxChildrenPerParent;
     ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
     ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
     ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
@@ -71,8 +72,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
     muxReactiveWorkerInit(&ts->worker_states[0].reactive);
-    bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    muxDetachedInit(&ts->worker_states[0].credit.detached, &ts->limits, &ts->memory_budget);
 
     if (mode == kConcurrencyModeFixedConnectionsCount)
     {
@@ -98,7 +98,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
                "Mux did not publish and initialize its carrier");
     line_t *parent = parent_ls->l;
     lineRef(parent);
-    twfRequire(parent_ls->children_count == 1, "the real Mux Init did not attach the UdpListener-owned child");
+    twfRequire(muxChildCount(parent_ls) == 1, "the real Mux Init did not attach the UdpListener-owned child");
 
     twfBeginWorkerQuiesce(&env.worker);
     localidletableQuiesce(idle_table);
@@ -107,7 +107,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(socket.idle_tables[0] == NULL, "SocketManager retained the drained UdpListener inventory");
     twfRequire(! lineIsAlive(child), "UdpListener source drain left its owned child alive");
-    twfRequire(lineIsAlive(parent) && parent_ls->children_count == 0,
+    twfRequire(lineIsAlive(parent) && muxChildCount(parent_ls) == 0,
                "source shutdown did not detach exactly the Mux child");
     twfRequireEqualU32(trace.prev_finish, 0, "Mux reflected Finish toward the source owner");
 

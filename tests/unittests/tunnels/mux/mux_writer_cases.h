@@ -598,7 +598,7 @@ static void caseWriterCancellation(pq_wait_end_t end, bool controls, bool deferr
         twfRequire(parseFrames(f.capture, f.trace.capture_len, frames, 2) == 1U + owed && frames[0].cid == 100 &&
                        frames[0].flags == kMuxFlagData &&
                        (! owed || (frames[1].cid == kTestChildCid && frames[1].flags == kMuxFlagClose)) &&
-                       parent->children_count == 1 && ! parent->parent_state->writer_head &&
+                       muxChildCount(parent) == 1 && ! parent->parent_state->writer_head &&
                        ! parent->parent_state->writer_tail,
                    "canceling a writer left a turn or published extra wire bytes");
     }

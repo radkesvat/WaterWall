@@ -211,9 +211,10 @@ void muxLogParentStats(mux_line_t *parent, uint8_t flow_control, uint8_t selecto
             ++peer_flow_paused;
     }
 
-    const mux_parent_output_t *output = &state->output;
-    const wid_t                wid    = lineGetWID(parent->l);
-    const uint64_t             now_us = wloopNowLoopRunTime(getWorkerLoop(wid));
+    const mux_parent_output_t *output   = &state->output;
+    const uint32_t             children = muxChildCount(parent);
+    const wid_t                wid      = lineGetWID(parent->l);
+    const uint64_t             now_us   = wloopNowLoopRunTime(getWorkerLoop(wid));
     LOGI("%s: main line stats wid=%u children-count=%u wire-session-count=%u children-close-pending=%zu "
          "childs-read-paused=%u childs-write-paused=%u "
          "parent-child-queue-charge=%zu parent-input-queue-charge=%zu "
@@ -225,8 +226,8 @@ void muxLogParentStats(mux_line_t *parent, uint8_t flow_control, uint8_t selecto
          "flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s",
          upstream ? "MuxClient" : "MuxServer",
          (unsigned int) wid,
-         parent->children_count,
-         state->credit ? muxCreditCount(state->credit) : parent->children_count,
+         children,
+         state->credit ? muxCreditCount(state->credit) : children,
          state->credit ? muxCreditClosingCount(state->credit) : muxReactiveClosingCount(state->receive),
          child_read_paused,
          child_write_paused,

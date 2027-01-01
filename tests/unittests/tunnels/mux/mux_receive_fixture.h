@@ -82,7 +82,7 @@ static void exerciseSkewedArrival(tunnel_t *mux, line_t *carrier, line_t *older,
     const bool      up      = ! muxToCarrierUpstream(parent);
     const size_t    charge  = decodedCost(pool, kEntry);
     const size_t    next    = decodedCost(pool, kTrigger);
-    twfRequire(2 * charge > next && 2 * charge + next <= UINT32_MAX && parent->children_count == 5,
+    twfRequire(2 * charge > next && 2 * charge + next <= UINT32_MAX && muxChildCount(parent) == 5,
                "skewed charge setup is not exercising a smaller arrival");
     setReceiveLimits(parent, limits, limits->child_buffer_limit, (uint32_t) (2 * charge + next - 1));
     trigger->open_frame_submitted = true;
@@ -105,7 +105,7 @@ static void exerciseSkewedArrival(tunnel_t *mux, line_t *carrier, line_t *older,
     twfRequire(frame.flags == kMuxFlagClose && frame.cid == cid && ! trace->prev_finish && ! trace->next_finish,
                "the wrong CID failed or the failed stream reported Finish");
     twfRequire(! lineIsAlive(arriving) && arriving->aborting && ! muxFindChildByConnectionId(parent, cid) &&
-                   lineIsAlive(carrier) && parent->children_count == 4 &&
+                   lineIsAlive(carrier) && muxChildCount(parent) == 4 &&
                    lineQueuedCost(older, up).charge == 2 * charge &&
                    muxChildQueueUsage(parent->parent_state).charge == 2 * charge,
                "arrival overflow displaced a larger sibling or released an unrelated charge");

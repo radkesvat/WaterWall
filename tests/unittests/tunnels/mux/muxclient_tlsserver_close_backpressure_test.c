@@ -73,9 +73,9 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
     else
     {
-        mxbRequire(mxbMuxClientChildIsParentGoneDraining(&fixture) && mxbMuxClientChildHasNoParent(&fixture),
-                   "MuxClient parent loss did not publish a pointer-free detached drain");
-        mxbRequire(mxbMuxClientDetachedChildren(&fixture) == 1 &&
+        mxbRequire(mxbMuxClientChildIsDetached(&fixture),
+                   "MuxClient parent loss did not preserve the detached child queue");
+        mxbRequire(mxbMuxClientBlockedChildren(&fixture) == 1 &&
                        mxbMuxClientDetachedCharge(&fixture) == retained_charge,
                    "MuxClient parent loss published incorrect detached accounting");
     }
@@ -129,7 +129,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
     else
     {
-        mxbRequire(mxbMuxClientDetachedChildren(&fixture) == 0 && mxbMuxClientDetachedCharge(&fixture) == 0,
+        mxbRequire(mxbMuxClientBlockedChildren(&fixture) == 0 && mxbMuxClientDetachedCharge(&fixture) == 0,
                    "MuxClient detached accounting survived terminal completion");
     }
     mxbRequirePlaintext(&fixture);

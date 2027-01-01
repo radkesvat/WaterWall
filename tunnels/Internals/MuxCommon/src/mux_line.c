@@ -72,23 +72,22 @@ void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_b
     state->credit = muxCreditCreate(parent->t, parent->l, &config);
 }
 
-/* Received Finish can still owe ordered input to existing children.
- * WW invokes parent cleanup once that input has settled. */
-void muxFinishParentInput(mux_line_t *parent)
-{
-    assert(! parent->is_child);
-    parent->parent_finishing = true;
-    if (parent->parent_state->credit)
-        muxCreditFinishInput(parent->parent_state->credit);
-    else
-        muxReactiveFinishInput(parent);
-}
-
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget)
 {
-    mux_parent_state_t *state = ls->parent_state;
-    if (UNLIKELY(ls->deferred_close.line || ls->child_prev || ls->child_next || ls->parent || ls->children_count ||
-                 ls->binding || ls->writer))
+    tunnel_t           *t          = ls->t;
+    mux_parent_state_t *state      = ls->parent_state;
+    line_t             *only_child = NULL;
+    if (state)
+    {
+        ls->parent_finishing = true;
+        if (state->credit)
+            only_child = muxDetachCreditParent(ls);
+        else
+            muxReactiveDetachParent(ls);
+    }
+
+    if (UNLIKELY(ls->deferred_close.line || ls->child_prev || ls->child_next || ls->parent || ls->binding ||
+                 ls->writer))
     {
         LOGF("Mux: destroying a line while linked to a parent, children or a deferred notification");
         abortProgramNow(1);
@@ -99,13 +98,13 @@ void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget)
         LOGF("Mux: destroying state with local source holds still linked");
         abortProgramNow(1);
     }
-    if (UNLIKELY(ls->is_child != (state == NULL) || (state && mux_child_map_t_size(&state->child_map))))
+    if (UNLIKELY(ls->is_child != (state == NULL) || (state && muxChildCount(ls))))
     {
         LOGF("Mux: incorrect parent state or nonempty CID index during destruction");
         abortProgramNow(1);
     }
-    if (UNLIKELY(bufferqueueGetCharge(&ls->packed) || bufferqueueGetLength(&ls->packed) ||
-                 bufferqueueGetEntryCount(&ls->packed)))
+    if (UNLIKELY(ls->detached_blocked || ls->packed.budget || bufferqueueGetCharge(&ls->packed) ||
+                 bufferqueueGetLength(&ls->packed) || bufferqueueGetEntryCount(&ls->packed)))
     {
         LOGF("Mux: destroying a line with retained child data");
         abortProgramNow(1);
@@ -128,8 +127,10 @@ void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget)
     }
     if (ls->pressure)
         memoryFree(ls->pressure);
-    bufferqueueDestroy(&ls->packed);
     lineZeroState(ls, sizeof(*ls));
+
+    if (only_child)
+        muxCloseSingleChild(t, only_child);
 }
 
 buffer_budget_cost_t muxChildQueueUsage(const mux_parent_state_t *state)
@@ -145,15 +146,10 @@ buffer_budget_cost_t muxChildQueueUsage(const mux_parent_state_t *state)
 void muxIndexChild(mux_line_t *parent, mux_line_t *child)
 {
     assert(child != NULL && parent != NULL && child->is_child && (parent->is_child == false));
-    if (UNLIKELY(parent->parent_state == NULL || parent->children_count == UINT32_MAX ||
-                 muxFindChildByConnectionId(parent, child->connection_id) != NULL))
+    if (UNLIKELY(! parent->parent_state ||
+                 ! mux_child_map_t_insert(&parent->parent_state->child_map, child->connection_id, child).inserted))
     {
-        LOGF("Mux: duplicate CID insertion or parent child-count overflow");
-        abortProgramNow(1);
-    }
-    if (UNLIKELY(! mux_child_map_t_insert(&parent->parent_state->child_map, child->connection_id, child).inserted))
-    {
-        LOGF("Mux: failed to publish child CID index entry");
+        LOGF("Mux: failed to publish child CID %u", child->connection_id);
         abortProgramNow(1);
     }
     child->parent = parent;
@@ -167,8 +163,15 @@ void muxIndexChild(mux_line_t *parent, mux_line_t *child)
     }
 
     parent->child_next = child;
+}
 
-    parent->children_count++;
+void muxSyncChildSource(mux_line_t *child)
+{
+    if (child->binding)
+        muxReactiveSyncSource(child);
+    else
+        muxChildFlowSync(
+            child->t, child->l, &child->child_flow, child->close_state == kMuxChildCloseOpen, child->role->orientation);
 }
 
 void muxWaitForConsumer(mux_line_t *child, bool upstream)
@@ -254,13 +257,6 @@ void muxLeaveConnection(mux_line_t *child)
         child->child_next->child_prev = child->child_prev;
     }
 
-    if (UNLIKELY(child->parent->children_count == 0))
-    {
-        LOGF("Mux: parent child-count underflow");
-        abortProgramNow(1);
-    }
-    child->parent->children_count--;
-
     child->parent     = NULL;
     child->child_prev = NULL;
     child->child_next = NULL;
@@ -273,9 +269,9 @@ static void muxDetachChild(mux_line_t *child, bool reset)
     {
         assert(child->packed.budget == &state->packed_budget);
         muxCreditDetach(state->credit, child->connection_id, reset);
+        bufferqueueDestroy(&child->packed);
     }
     muxLeaveConnection(child);
-    bufferqueueDestroy(&child->packed);
 }
 
 /* A Credit session must drop its pointer before returning to the pump.
@@ -295,8 +291,15 @@ static void closeCreditChild(tunnel_t *t, line_t *line, bool failed)
     }
 }
 
-void muxCleanupAssociation(mux_line_t *child, line_cleanup_reason_t reason)
+void muxCleanupChild(mux_line_t *child, line_cleanup_reason_t reason)
 {
+    if (! child->parent)
+    {
+        if (child->detached)
+            muxReleaseDetachedChild(child);
+        return;
+    }
+
     mux_line_t     *parent  = child->parent;
     tunnel_t       *t       = child->t;
     line_t         *carrier = parent->l;
@@ -314,7 +317,7 @@ void muxCleanupAssociation(mux_line_t *child, line_cleanup_reason_t reason)
                 discard muxReactiveSendClose(t, carrier, cid, true);
             if (muxParentActive(t, carrier))
                 muxReactiveWakeWriter(parent);
-            if (muxParentActive(t, carrier) && ! parent->children_count && parent->role->idle)
+            if (muxParentActive(t, carrier) && ! muxChildCount(parent) && parent->role->idle)
                 parent->role->idle(t, carrier);
         }
     }
@@ -326,44 +329,6 @@ mux_line_t *muxFindChildByConnectionId(mux_line_t *parent, mux_cid_t cid)
     assert(parent != NULL && ! parent->is_child && parent->parent_state != NULL);
     mux_child_map_t_iter found = mux_child_map_t_find(&parent->parent_state->child_map, cid);
     return found.ref == mux_child_map_t_end(&parent->parent_state->child_map).ref ? NULL : found.ref->second;
-}
-
-bool muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget)
-{
-    mux_parent_state_t *state = child->parent->parent_state;
-    assert(child->close_state == kMuxChildCloseOpen);
-    assert(! child->deferred_close.line);
-    const bool upstream   = ! muxToCarrierUpstream(child->parent);
-    const bool departed   = tunnelStreamReaderGone(child->t, child->l, upstream);
-    const bool incomplete = muxCreditHasIncompleteData(state->credit, child->connection_id);
-    tunnelCancelNotify(child->t, child->l, upstream, kNotifyDelivery | kNotifyPressure | kNotifyReaderGone);
-    muxLeaveConnection(child);
-
-    // A departed reader no longer needs the private suffix. Its endpoint
-    // can still owe an earlier parked write, which Abort would cancel.
-    // Stage both outcomes until every sibling has detached.
-    child->close_state = kMuxChildCloseParentGonePending;
-    if (departed || incomplete)
-    {
-        muxDetachedQueueDestroy(budget, &child->packed);
-        if (! departed)
-            child->close_state = kMuxChildCloseLocalPending;
-        return false;
-    }
-    muxWatchChild(child);
-    return true;
-}
-
-bool muxBeginCreditDrain(mux_line_t *child)
-{
-    assert(child->is_child && ! child->parent);
-    if (child->close_state == kMuxChildCloseLocalPending)
-        tunnelFailLine(child->t, child->l);
-    else if (tunnelStreamReaderGone(child->t, child->l, child->role->orientation == kMuxChildrenTowardNext))
-        tunnelCloseFrom(child->t, child->l);
-    else
-        return true;
-    return false;
 }
 
 void muxProtocolProgress(tunnel_t *t, line_t *line)
@@ -389,83 +354,6 @@ void muxProtocolProgress(tunnel_t *t, line_t *line)
         return;
     }
 
-    // Only Credit retains a detached packed queue. Its last handoff
-    // or a pressure change can unblock the same deferred drain.
-    if (ls->close_state == kMuxChildCloseLocalPending)
-        return;
-    if (tunnelNotified(t, line, up, kNotifyPressure))
-    {
-        ls->role->set_blocked(t, ls, tunnelConsumerPaused(t, line, up));
-        if (ls->close_state == kMuxChildCloseLocalPending)
-            return;
-        muxWatchChild(ls);
-    }
-    if (! ls->detached_blocked && ls->close_state == kMuxChildCloseParentGoneDraining && ! ls->deferred_close.line)
-        ls->role->defer(t, ls);
-}
-
-/* Ordinary queued feedback clears at a worker boundary. A parked
- * delivery waits for its own direction, without polling the worker or
- * blocking replies, other CIDs or the carrier's control frames. */
-static bool waitForPackedDelivery(mux_line_t *child)
-{
-    line_t    *line     = child->l;
-    const bool upstream = child->role->orientation == kMuxChildrenTowardNext;
-    const bool paused   = tunnelConsumerPaused(child->t, line, upstream);
-    if (paused != child->detached_blocked)
-    {
-        child->role->set_blocked(child->t, child, paused);
-        if (child->close_state == kMuxChildCloseLocalPending)
-            return true;
-        // A handoff can change the level before its decision has entered.
-        muxWatchChild(child);
-    }
-    if (child->detached_blocked || child->deferred_close.line ||
-        tunnelNotifyPending(child->t, line, upstream, kNotifyDelivery))
-        return true;
-
-    if (! tunnelDispatchHasRunnableEntries(line))
-    {
-        if (tunnelPayloadPending(line, upstream))
-        {
-            const bool waiting = tunnelNotifyDelivery(child->t, line, upstream, false);
-            discard    waiting; // The inventory still owns shutdown.
-            return true;
-        }
-        if (! bufferqueueGetEntryCount(&child->packed) || tunnelDispatchCanStartBatch(line))
-            return false;
-    }
-    child->role->defer(child->t, child);
-    return true;
-}
-
-/* A nonempty drain rechecks the receiving level after each handoff. */
-mux_child_drain_result_t muxDrainPacked(mux_line_t *child, mux_memory_budget_t *detached)
-{
-    assert(! child->parent && detached);
-    if (waitForPackedDelivery(child))
-        return kMuxChildDrainBlocked;
-
-    buffer_queue_t *queue   = &child->packed;
-    size_t          bytes   = 0;
-    unsigned        entries = 0;
-    do
-    {
-        if (bufferqueueGetEntryCount(queue))
-        {
-            if (muxTurnFull(bytes, entries))
-            {
-                child->role->defer(child->t, child);
-                return kMuxChildDrainBlocked;
-            }
-            sbuf_t *buf = muxDetachedQueuePop(detached, queue);
-            ++entries;
-            bytes += sbufGetLength(buf);
-            muxHandoff(child->t, child->l, child->role->orientation == kMuxChildrenTowardNext, buf);
-            if (waitForPackedDelivery(child))
-                return kMuxChildDrainBlocked;
-        }
-
-    } while (bufferqueueGetEntryCount(queue));
-    return kMuxChildDrainReadyToFinish;
+    if (ls->close_state == kMuxChildCloseDetached)
+        muxDetachedProgress(ls);
 }

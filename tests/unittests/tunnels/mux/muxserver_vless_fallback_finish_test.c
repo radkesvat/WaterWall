@@ -59,8 +59,6 @@ static void configureMux(muxserver_vless_fixture_t *fixture)
     ts->initial_child_idle_timeout_ms     = 60000;
     ts->active_child_idle_timeout_ms      = 60000;
     ts->workers_count                     = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 }
 
 static void fixtureSetup(muxserver_vless_fixture_t *fixture)
@@ -175,7 +173,7 @@ static void caseCloseChildKeepsParent(void)
     twfRequireEqualU32(fixture.fallback.finish_calls, 1, "fallback did not receive one Finish");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "MuxServer did not emit its child Close frame exactly once");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "VlessServer reflected Finish toward the MuxServer parent");
-    twfRequire(parent_ls->child_next == NULL && parent_ls->children_count == 0,
+    twfRequire(parent_ls->child_next == NULL && muxChildCount(parent_ls) == 0,
                "MuxServer retained the closed child in its parent state");
     requireChildResourcesReleased(&fixture);
 

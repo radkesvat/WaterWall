@@ -2,19 +2,35 @@
 
 #include "MuxCommon/credit/wire.h"
 #include "MuxCommon/mux_child_flow.h"
+#include "MuxCommon/mux_deferred_close.h"
+#include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_memory.h"
 #include "MuxCommon/mux_pressure.h"
 
 typedef struct mux_credit_parent_s mux_credit_parent_t;
 
-/* Zero-initialized in each node's worker state. One timer covers the next
- * batching, negotiation or terminal deadline across this worker's parents. */
+/* Each worker owns the packed queues that survive carrier loss, including
+ * writable children waiting for their first turn. Only paused children
+ * consume blocked quota. */
+typedef struct
+{
+    buffer_budget_t       budget;
+    size_t                blocked_count;
+    size_t                blocked_charge;
+    const mux_limits_t   *limits;
+    mux_memory_budget_t  *memory;
+    mux_deferred_closes_t closes;
+} mux_detached_t;
+
+/* Initialize the detached budget in the node's zeroed worker state. One
+ * timer covers batching, negotiation and close deadlines for all parents. */
 typedef struct mux_credit_worker_s
 {
     mux_credit_parent_t *parents;
     mux_credit_parent_t *due_head, *due_tail;
     wtimer_t            *timer;
     uint64_t             deadline;
+    mux_detached_t       detached;
 } mux_credit_worker_t;
 
 typedef struct mux_credit_config_s
@@ -48,6 +64,9 @@ bool muxCreditValidateConfig(uint32_t slots, uint32_t child_limit, uint32_t pare
 mux_credit_parent_t *muxCreditCreate(tunnel_t *t, line_t *parent, const mux_credit_config_t *config);
 void                 muxCreditDestroy(mux_credit_parent_t *credit);
 void                 muxCreditQuiesce(mux_credit_worker_t *worker);
+void                 muxDetachedInit(mux_detached_t *detached, const mux_limits_t *limits, mux_memory_budget_t *memory);
+void                 muxDetachedCheck(const mux_detached_t *detached);
+
 /* Server only, after its owned children drain. Borrowed carrier lines
  * can remain until their source's worker stop hook runs. */
 void     muxCreditDrainSessions(mux_credit_worker_t *worker);

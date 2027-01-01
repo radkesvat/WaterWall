@@ -62,10 +62,6 @@ void mxbMuxClientCreate(mxb_fixture_t *fixture)
     ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
     ts->limits.max_children                  = 16;
     muxclientTestBind(fixture->mux);
-    bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 }
 
 void mxbMuxClientFeedParent(mxb_fixture_t *fixture, bool include_close)
@@ -93,19 +89,15 @@ bool mxbMuxClientChildIsPeerDraining(const mxb_fixture_t *fixture)
     return ! lineTunnelIsAttached(fixture->child, fixture->mux) && lineHasCloseDeadline(fixture->child);
 }
 
-bool mxbMuxClientChildIsParentGoneDraining(const mxb_fixture_t *fixture)
+bool mxbMuxClientChildIsDetached(const mxb_fixture_t *fixture)
 {
+    muxclient_tstate_t *ts = tunnelGetState(fixture->mux);
     if (! fixture->credit)
-        return ! lineTunnelIsAttached(fixture->child, fixture->mux) && lineHasCloseDeadline(fixture->child);
-    return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
-           kMuxChildCloseParentGoneDraining;
-}
-
-bool mxbMuxClientChildHasNoParent(const mxb_fixture_t *fixture)
-{
-    if (! fixture->credit)
-        return ! lineTunnelIsAttached(fixture->child, fixture->mux);
-    return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->parent == NULL;
+        return ! lineTunnelIsAttached(fixture->child, fixture->mux) && lineHasCloseDeadline(fixture->child) &&
+               ts->worker_states[0].reactive.detached_count == 1 && linePayloadParked(fixture->child, false);
+    mux_line_t *child = lineGetState(fixture->child, fixture->mux);
+    return ! child->parent && child->close_state == kMuxChildCloseDetached &&
+           child->packed.budget == &ts->worker_states[0].credit.detached.budget && child->detached_blocked;
 }
 
 size_t mxbMuxClientChildQueuedBytes(const mxb_fixture_t *fixture)
@@ -129,35 +121,29 @@ size_t mxbMuxClientParentQueueCharge(const mxb_fixture_t *fixture)
     return muxChildQueueUsage(parent_ls->parent_state).charge;
 }
 
-uint32_t mxbMuxClientDetachedChildren(const mxb_fixture_t *fixture)
+size_t mxbMuxClientBlockedChildren(const mxb_fixture_t *fixture)
 {
-    if (! fixture->credit)
-        return ((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].reactive.detached_count;
-    return ((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].detached_child_count;
+    muxclient_tstate_t       *ts     = tunnelGetState(fixture->mux);
+    muxclient_worker_state_t *worker = &ts->worker_states[0];
+    return fixture->credit ? worker->credit.detached.blocked_count : worker->reactive.blocked_count;
 }
 
 size_t mxbMuxClientDetachedCharge(const mxb_fixture_t *fixture)
 {
-    if (! fixture->credit)
-        return bufferbudgetGetUsage(
-                   &((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].reactive.detached)
-            .charge;
-    return bufferbudgetGetUsage(
-               &((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].detached_queue_budget)
-        .charge;
+    muxclient_tstate_t       *ts     = tunnelGetState(fixture->mux);
+    muxclient_worker_state_t *worker = &ts->worker_states[0];
+    return bufferbudgetGetUsage(fixture->credit ? &worker->credit.detached.budget : &worker->reactive.detached).charge;
 }
 
 void mxbMuxClientDestroy(mxb_fixture_t *fixture)
 {
     muxclient_tstate_t *ts = tunnelGetState(fixture->mux);
-    mxbRequire(ts->worker_states[0].detached_child_count == 0 &&
-                   bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge == 0,
-               "MuxClient composition teardown retained detached accounting");
+    muxDetachedCheck(&ts->worker_states[0].credit.detached);
 
     if (fixture->parent)
     {
         muxclient_lstate_t *parent = lineGetState(fixture->parent, fixture->mux);
-        mxbRequire(lineCanStartWork(fixture->parent, fixture->mux) && ! parent->children_count,
+        mxbRequire(lineCanStartWork(fixture->parent, fixture->mux) && ! muxChildCount(parent),
                    "surviving parent retained a service");
         if (fixture->credit)
             mxbRequire(! muxCreditCount(parent->parent_state->credit), "DONE did not reclaim the slot");

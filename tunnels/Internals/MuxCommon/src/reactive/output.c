@@ -28,7 +28,7 @@ static void outputChanged(void *userdata)
     if (state->pressure.output)
         muxPressureOutput(&state->pressure);
     if (! state->writer_head && ! state->local_holds.head && ! output->sources_throttled &&
-        (parent->children_count || ! parent->role->idle || muxOutputCount(output)))
+        (muxChildCount(parent) || ! parent->role->idle || muxOutputCount(output)))
         return;
     const bool waiting = tunnelRequestTurn(parent->t, parent->l, output->upstream, false);
     discard    waiting; // Retirement and worker drain own remaining work.
@@ -150,7 +150,7 @@ void muxReactiveDrain(tunnel_t *t, line_t *carrier)
     // A control can have crossed high water without holding its own
     // child. Recheck capacity-only waiters after the gate has reopened.
     muxReactiveWakeWriter(parent);
-    if (! parent->children_count && parent->role->idle)
+    if (! muxChildCount(parent) && parent->role->idle)
         parent->role->idle(t, carrier);
 }
 

@@ -5,23 +5,14 @@
 typedef mux_line_t         muxclient_lstate_t;
 typedef mux_parent_state_t muxclient_parent_state_t;
 
-void muxclientDeferChild(tunnel_t *t, muxclient_lstate_t *child);
-void muxclientSyncChildSource(tunnel_t *t, muxclient_lstate_t *child);
-
 typedef struct muxclient_worker_state_s
 {
     mux_reactive_worker_t reactive;
     muxclient_lstate_t   *owned_parents;
     line_t               *selectable_parent; // Timer and counter modes.
     local_idle_table_t   *keepalive_table;
-    buffer_budget_t       detached_queue_budget;
-    buffer_budget_t       pending_loss_queue_budget; // Child queues waiting for their first detached drain.
-    mux_deferred_closes_t deferred_closes;
     uint64_t              pressure_generation;
     mux_credit_worker_t   credit;
-    uint32_t              detached_child_count;
-    uint32_t              blocked_child_count; // Paused subset of the detached registry.
-    size_t                blocked_child_charge;
     uint64_t              next_parent_id;
     uint64_t              next_child_key;
     uint32_t              stall_retired_parents;
@@ -75,12 +66,7 @@ void     muxclientRetireUnresponsiveParent(tunnel_t *t, line_t *carrier);
 
 void muxclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-input_result_t muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-
 void muxclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-input_result_t muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
@@ -93,7 +79,6 @@ void    muxclientScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 /* Stop selection now and close once outstanding sessions and output have drained. */
 void muxclientCloseIdleExhaustedParent(muxclient_lstate_t *parent);
 
-void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
 void muxclientCloseParent(tunnel_t *t, line_t *parent_l);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);

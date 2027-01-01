@@ -157,9 +157,16 @@ or without a node budget. If the Payload would exceed either bound, the
 child receiving it is aborted. Larger siblings keep their data.
 
 After carrier loss, queued and retained child data stays charged until
-consumption, transfer or cancellation, even with both detached limits disabled. The node
-budget must also cover any later growth of a detached queue. Allow
+consumption, transfer or cancellation. This includes writable queues
+waiting for a turn, even with both detached limits disabled. The node
+budget also covers later growth of a detached Reactive queue. Allow
 separate headroom for temporary processing, pools and other nodes.
+
+The detached limits apply per worker to blocked children. Reactive Mux
+counts a child only while a hold blocks an undelivered Payload. Credit
+Mux counts every paused destination. For example, a paused child with
+only Finish left to send counts toward `detached-child-limit`. Its
+empty packed queue adds zero bytes to `detached-buffer-limit`.
 
 Reactive Mux keeps the entire write reservation until WaterWall releases
 the parent line's outgoing queue budget. A later tunnel can still queue
@@ -371,8 +378,9 @@ zero outside a throttle episode. `parent-child-queue-charge` and
 `parent-input-queue-charge` describe incoming storage. Logging remains optional
 and has no role in flow-control progress.
 
-Use `wire-session-count` to see occupied slots. In Reactive Mux it matches
-`children-count`. In Credit Mux it includes closing records, and
+`children-count` reports live child CIDs on this parent. In Reactive Mux,
+`wire-session-count` matches it. In Credit Mux, `wire-session-count`
+includes closing records even after the child leaves, and
 `childs-read-paused` includes writers waiting for wire credit.
 
 `children-close-pending` counts children still closing. In Reactive Mux
@@ -754,20 +762,20 @@ For replies coming back from a child, `MuxServer` adds the same header and sends
 On service Finish, Reactive Mux drains any retained Data before sending
 Close. The parent keeps the queued frames even when the child retires.
 
-A peer Close removes the CID from routing immediately. Ignore later
-Data for that closed CID. Earlier bytes and any pending Init stay ahead
+Reactive Mux removes the CID from routing on peer Close and ignores
+later Data for that CID. Earlier bytes and any pending Init stay ahead
 of Finish at each receiver. A blocked receiver can drain them after
 Unblock. A receiver flushing private output may defer Finish. All of
 this work shares the child's original closing deadline. Losing required
 bytes or running out of time aborts that stream.
 
 When the carrier stops accepting output, Mux stops new associations,
-probes and writes. On carrier loss, detach every sibling before notifying
-any of them. Accepted child data can still drain after the Mux endpoint
-retires. Only a hold that blocks undelivered Payload uses
-blocked-child quota. An empty gate, a Pause alone or a pending
-private flush does not. Writable data still counts against
-[the node budget](#node-memory-budget).
+probes and writes. On carrier loss, Mux detaches every sibling before
+notifying any of them. In Reactive Mux, WaterWall can deliver earlier
+data after the Mux slot retires. In Credit Mux, each surviving child
+drains its packed queue and waits for a writable destination before
+Finish. The [node budget and detached limits](#node-memory-budget)
+apply throughout the drain.
 
 See [parent loss and detached delivery](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/protocols/mux#parent-loss).
 

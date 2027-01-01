@@ -372,7 +372,7 @@ static void caseBorrowedTransfer(bool refuse)
     tunnelNextUpstreamInit(f.prev, borrowed);
     muxTestSettle();
     buffer_budget_t *receive = &parent->parent_state->receive->budget;
-    twfRequire(pqPriorCharge == cost && parent->children_count == 1U + ! refuse &&
+    twfRequire(pqPriorCharge == cost && muxChildCount(parent) == 1U + ! refuse &&
                    parent->connection_id == (mux_cid_t) kTestChildCid + ! refuse &&
                    ts->worker_states[0].reactive.bindings == 1U + ! refuse &&
                    bufferbudgetGetUsage(receive).charge == (refuse ? 0 : cost) && ! pqDeliveries,

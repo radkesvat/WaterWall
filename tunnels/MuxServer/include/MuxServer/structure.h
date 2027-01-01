@@ -5,25 +5,10 @@
 typedef mux_line_t         muxserver_lstate_t;
 typedef mux_parent_state_t muxserver_parent_state_t;
 
-void muxserverDeferChild(tunnel_t *t, muxserver_lstate_t *child);
-void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child);
-
-typedef struct muxserver_detached_registry_s
-{
-    muxserver_lstate_t *head;
-    uint32_t            count;
-    buffer_budget_t     queue_budget;
-    uint32_t            blocked_count;
-    size_t              blocked_charge; // Writable deliveries retain registry ownership but consume no blocked quota.
-} muxserver_detached_registry_t;
-
 typedef struct muxserver_worker_state_s
 {
     mux_reactive_worker_t         reactive;
     mux_credit_worker_t           credit;
-    muxserver_detached_registry_t detached_registry;
-    buffer_budget_t               pending_close_budget;
-    mux_deferred_closes_t         deferred_closes;
     uint64_t                      pressure_generation;
     local_idle_table_t           *child_idle_table;
 } muxserver_worker_state_t;
@@ -98,12 +83,7 @@ void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
 
 void muxserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void muxserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-input_result_t muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-
 void muxserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void muxserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-input_result_t muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
@@ -120,7 +100,5 @@ bool                         muxserverEnsureChildIdleTable(tunnel_t *t, line_t *
 WW_MUST_USE bool             muxserverArmChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 
-void                           muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);
 void                           muxserverCloseParent(tunnel_t *t, line_t *parent_l);
-muxserver_detached_registry_t *muxserverGetDetachedRegistry(tunnel_t *t, line_t *child_l);
 muxserver_worker_state_t      *muxserverGetWorkerState(tunnel_t *t, line_t *line);

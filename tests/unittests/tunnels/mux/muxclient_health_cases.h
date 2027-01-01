@@ -591,7 +591,7 @@ static void checkIdleParentTimeout(bool at_transport)
     else
         tunnelHoldPressure(f.next, parent_l, true);
     fixtureFinishChild(&f, child);
-    twfRequire(lineIsAlive(parent_l) && ! parent->children_count && linePayloadParked(parent_l, true) &&
+    twfRequire(lineIsAlive(parent_l) && ! muxChildCount(parent) && linePayloadParked(parent_l, true) &&
                    tunnelReceiverPayloadPending(f.mux, parent_l, true) &&
                    tunnelReceiverPayloadPending(f.next, parent_l, true) == at_transport &&
                    atomicLoadU64Relaxed(&ts->memory_budget.used) == reservation,

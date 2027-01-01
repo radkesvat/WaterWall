@@ -51,16 +51,16 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onRetryUpstream    = muxReactiveDrain;
+    t->onRetryUpstream           = muxReactiveDrain;
     t->required_input_downstream = kMuxMaxDataFrameLength;
-    t->onProtocolProgress = muxProtocolProgress;
-    t->onLineCleanup = muxclientCleanup;
-    t->fnInitU    = &muxclientTunnelUpstreamInit;
-    t->fnFinishU  = &muxclientTunnelUpstreamFinish;
-    t->fnPayloadU    = &muxclientTunnelUpstreamPayload;
-    t->fnEstD     = &muxclientTunnelDownstreamEst;
-    t->fnFinishD  = &muxclientTunnelDownstreamFinish;
-    t->fnPayloadD    = &muxclientTunnelDownstreamPayload;
+    t->onProtocolProgress        = muxProtocolProgress;
+    t->onLineCleanup             = muxclientCleanup;
+    t->fnInitU                   = muxclientTunnelUpstreamInit;
+    t->fnFinishU                 = muxChildFinish;
+    t->fnPayloadU                = muxChildPayload;
+    t->fnEstD                    = muxclientTunnelDownstreamEst;
+    t->fnFinishD                 = muxParentFinish;
+    t->fnPayloadD                = muxParentPayload;
 
     t->onWorkerQuiesce = &muxclientTunnelOnWorkerQuiesce;
     t->onWorkerStop = &muxclientTunnelOnWorkerStop;
@@ -109,10 +109,7 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
         muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
-        bufferbudgetInit(&ts->worker_states[wid].detached_queue_budget,
-                         (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-        bufferbudgetInit(&ts->worker_states[wid].pending_loss_queue_budget,
-                         (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+        muxDetachedInit(&ts->worker_states[wid].credit.detached, &ts->limits, &ts->memory_budget);
     }
 
     ts->concurrency_mode =

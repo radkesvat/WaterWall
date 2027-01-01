@@ -271,8 +271,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         {
             muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
             muxTestStopWorker(fixture->mux, &fixture->workers[wid]);
-            require(ts->worker_states[wid].detached_registry.count == 0,
-                    "aggregate race retained a detached child during teardown");
+            muxReactiveWorkerCheck(&ts->worker_states[wid].reactive);
             require(ts->worker_states[wid].child_idle_table == NULL,
                     "aggregate race retained an idle table during teardown");
         }

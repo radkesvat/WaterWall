@@ -74,12 +74,11 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
     else
     {
-        mxbRequire(mxbMuxServerChildIsParentGoneDraining(&fixture) && mxbMuxServerChildHasNoParent(&fixture),
-                   "MuxServer parent loss did not publish a pointer-free detached drain");
-        mxbRequire(mxbMuxServerDetachedChildren(&fixture) == 1 &&
-                       mxbMuxServerDetachedCharge(&fixture) == retained_charge &&
-                       mxbMuxServerDetachedHeadIsChild(&fixture),
-                   "MuxServer parent loss published incorrect owner-registry accounting");
+        mxbRequire(mxbMuxServerChildIsDetached(&fixture),
+                   "MuxServer parent loss did not preserve the detached child queue");
+        mxbRequire(mxbMuxServerBlockedChildren(&fixture) == 1 &&
+                       mxbMuxServerDetachedCharge(&fixture) == retained_charge,
+                   "MuxServer parent loss published incorrect detached accounting");
     }
 
     mxbTlsClientResumeWire(&fixture);
@@ -102,7 +101,7 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause, uint8_t flow_c
     else
     {
         mxbRequire(mxbMuxServerDetachedCharge(&fixture) == mxbMuxServerChildQueueCharge(&fixture),
-                   "MuxServer detached partial drain unbalanced child and registry charge");
+                   "MuxServer detached partial drain unbalanced child and worker charge");
     }
     mxbRequire(fixture.wire_payload_calls == 0,
                "delayed TlsClient shaping output reached the peer before explicit ready-output driving");
@@ -131,8 +130,8 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
     else
     {
-        mxbRequire(mxbMuxServerDetachedChildren(&fixture) == 0 && mxbMuxServerDetachedCharge(&fixture) == 0,
-                   "MuxServer detached registry survived terminal completion");
+        mxbRequire(mxbMuxServerBlockedChildren(&fixture) == 0 && mxbMuxServerDetachedCharge(&fixture) == 0,
+                   "MuxServer detached accounting survived terminal completion");
     }
     mxbRequirePlaintext(&fixture);
     mxbRequire(credit || (fixture.wire_resumes == startup_releases && ! fixture.saw_close),

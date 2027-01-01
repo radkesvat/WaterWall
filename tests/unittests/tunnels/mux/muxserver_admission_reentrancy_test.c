@@ -177,8 +177,6 @@ static void fixtureSetup(muxserver_admission_fixture_t *fixture, uint32_t captur
     ts->memory_high_watermark_percent     = 85;
     ts->memory_low_watermark_percent      = 75;
     ts->workers_count                     = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     muxserverTestBind(fixture->mux);
     fixture->chain   = twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->mux, fixture->next}, 3, false);
@@ -287,12 +285,12 @@ static void caseExactPerParentCapPreservesSiblings(void)
     sendFrame(&fixture, parent_l, 205, kMuxFlagOpen, 0);
     sendFrame(&fixture, parent_l, 409, kMuxFlagOpen, 0);
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
-    twfRequireEqualU32(parent_ls->children_count, 3, "the exact per-parent cap was not admitted");
+    twfRequireEqualU32(muxChildCount(parent_ls), 3, "the exact per-parent cap was not admitted");
     twfRequireEqualU32(fixture.trace.next_init, 3, "an admitted child was not initialized exactly once");
 
     sendFrame(&fixture, parent_l, 811, kMuxFlagOpen, 0);
     twfRequire(lineIsAlive(parent_l), "ordinary resource rejection closed the parent");
-    twfRequireEqualU32(parent_ls->children_count, 3, "resource rejection changed the sibling set");
+    twfRequireEqualU32(muxChildCount(parent_ls), 3, "resource rejection changed the sibling set");
     twfRequireEqualU32(fixture.trace.next_init, 3, "resource rejection allocated a temporary child");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 3, "resource rejection changed aggregate reservations");
@@ -324,7 +322,7 @@ static void caseAggregateCapAcrossParentsReusesOneReleasedSlot(void)
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 3, "aggregate cap was overrun across parents");
     twfRequireEqualU32(
-        second_parent_ls->children_count, 1, "aggregate rejection allocated a child on the second parent");
+        muxChildCount(second_parent_ls), 1, "aggregate rejection allocated a child on the second parent");
 
     muxserver_lstate_t *first_parent_ls = lineGetState(first_parent, fixture.mux);
     line_t             *victim_l        = first_parent_ls->child_next->l;
@@ -339,7 +337,7 @@ static void caseAggregateCapAcrossParentsReusesOneReleasedSlot(void)
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 3, "the released aggregate slot was not reusable");
     twfRequireEqualU32(
-        second_parent_ls->children_count, 2, "the replacement child was not attached to the requesting parent");
+        muxChildCount(second_parent_ls), 2, "the replacement child was not attached to the requesting parent");
     fixtureTeardown(&fixture);
 }
 
@@ -385,7 +383,7 @@ static void caseRejectedOpenRefillIgnoresWallClockChanges(void)
                        "a repeated wall-clock change refilled tokens without elapsed time");
     requireCloseFrame(&fixture, 105);
     twfRequire(lineIsAlive(parent_l), "wall-clock changes closed an otherwise permitted parent");
-    twfRequireEqualU32(parent_ls->children_count, 1, "rejection refill changed the admitted sibling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "rejection refill changed the admitted sibling");
     twfRequireEqualU32(fixture.trace.next_init, 1, "rejected Opens created a child during clock changes");
     fixtureTeardown(&fixture);
 }
@@ -416,40 +414,40 @@ static void caseMemoryAdmissionDrivesProductionParser(void)
 
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish abundant parser memory");
     sendFrame(&fixture, parent_l, 31, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 1, "fresh abundant memory did not admit an Open");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "fresh abundant memory did not admit an Open");
 
     provider.host_available = 150;
     atomicStoreU64Relaxed(&provider.now_ms, 200);
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish host pressure");
     sendFrame(&fixture, parent_l, 37, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 1, "fresh host pressure admitted an Open");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "fresh host pressure admitted an Open");
 
     provider.host_available = 200;
     atomicStoreU64Relaxed(&provider.now_ms, 300);
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish hysteresis-band memory");
     sendFrame(&fixture, parent_l, 41, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 1, "the hysteresis band reopened parser admission");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "the hysteresis band reopened parser admission");
 
     provider.host_available = 300;
     provider.cgroup_current = 700;
     atomicStoreU64Relaxed(&provider.now_ms, 400);
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish recovered memory");
     sendFrame(&fixture, parent_l, 43, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 2, "low-watermark recovery did not reopen parser admission");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "low-watermark recovery did not reopen parser admission");
 
     provider.cgroup_current = 900;
     atomicStoreU64Relaxed(&provider.now_ms, 500);
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish finite-cgroup pressure");
     sendFrame(&fixture, parent_l, 47, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 2, "finite-cgroup pressure admitted an Open");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "finite-cgroup pressure admitted an Open");
 
     atomicStoreU64Relaxed(&provider.now_ms, 1601);
     sendFrame(&fixture, parent_l, 53, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 2, "a stale snapshot reopened a pressure-closed parser gate");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "a stale snapshot reopened a pressure-closed parser gate");
 
     atomicStoreU64Relaxed(&ts->memory_admission_state, 0);
     sendFrame(&fixture, parent_l, 59, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 2, "stale fallback exceeded its conservative live-child ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "stale fallback exceeded its conservative live-child ceiling");
 
     GSTATE.system_load = saved_sampler;
     systemLoadSamplerDestroy(&sampler);
@@ -482,7 +480,7 @@ static void caseReserveBoundaryAndTwoConditionRecovery(void)
     GSTATE.system_load                 = &sampler;
     muxserver_lstate_t *parent_ls      = lineGetState(parent_l, fixture.mux);
     sendFrame(&fixture, parent_l, 301, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 1, "abundant reserve baseline did not admit a sibling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "abundant reserve baseline did not admit a sibling");
 
     provider.cgroup_current = 100;
     atomicStoreU64Relaxed(&provider.now_ms, 200);
@@ -491,7 +489,7 @@ static void caseReserveBoundaryAndTwoConditionRecovery(void)
     const uint32_t init_before = fixture.trace.next_init;
     sendFrame(&fixture, parent_l, 302, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 302);
-    twfRequireEqualU32(parent_ls->children_count, 1, "reserve equality allocated a child");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "reserve equality allocated a child");
     twfRequireEqualU32(fixture.trace.next_init, init_before, "reserve equality initialized a rejected child");
     twfRequire(lineIsAlive(parent_l), "reserve equality destroyed the parent or sibling");
 
@@ -501,7 +499,7 @@ static void caseReserveBoundaryAndTwoConditionRecovery(void)
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 303, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 303);
-    twfRequireEqualU32(parent_ls->children_count, 1, "below-reserve pressure allocated a child");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "below-reserve pressure allocated a child");
 
     provider.cgroup_limit   = 1000;
     provider.cgroup_current = 800;
@@ -511,14 +509,14 @@ static void caseReserveBoundaryAndTwoConditionRecovery(void)
     sendFrame(&fixture, parent_l, 304, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 304);
     twfRequireEqualU32(
-        parent_ls->children_count, 1, "headroom alone reopened the gate above the percentage low watermark");
+        muxChildCount(parent_ls), 1, "headroom alone reopened the gate above the percentage low watermark");
 
     provider.cgroup_current = 700;
     atomicStoreU64Relaxed(&provider.now_ms, 500);
     twfRequire(systemLoadSamplerUpdate(&sampler), "failed to publish complete recovery snapshot");
     sendFrame(&fixture, parent_l, 305, kMuxFlagOpen, 0);
     twfRequireEqualU32(
-        parent_ls->children_count, 2, "both percentage and reserve recovery conditions did not reopen admission");
+        muxChildCount(parent_ls), 2, "both percentage and reserve recovery conditions did not reopen admission");
 
     GSTATE.system_load = saved_sampler;
     systemLoadSamplerDestroy(&sampler);
@@ -550,7 +548,7 @@ static void caseInitialProviderStatusUsesImmediateFallback(system_memory_provide
     {
         sendFrame(&fixture, parent_l, 400U + index, kMuxFlagOpen, 0);
     }
-    twfRequireEqualU32(parent_ls->children_count,
+    twfRequireEqualU32(muxChildCount(parent_ls),
                        fallback_ceiling,
                        "initial provider status did not admit exactly the fallback ceiling");
     const uint32_t init_before = fixture.trace.next_init;
@@ -558,7 +556,7 @@ static void caseInitialProviderStatusUsesImmediateFallback(system_memory_provide
     sendFrame(&fixture, parent_l, 499, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 499);
     twfRequireEqualU32(
-        parent_ls->children_count, fallback_ceiling, "initial provider fallback exceeded its configured ceiling");
+        muxChildCount(parent_ls), fallback_ceiling, "initial provider fallback exceeded its configured ceiling");
     twfRequireEqualU32(fixture.trace.next_init, init_before, "initial provider fallback allocated a rejected child");
     twfRequire(lineIsAlive(parent_l), "initial provider fallback rejection destroyed the parent");
 
@@ -593,13 +591,13 @@ static void caseLastValidFreshnessThenFallback(void)
     atomicStoreU64Relaxed(&provider.now_ms, 1100);
     sendFrame(&fixture, parent_l, 502, kMuxFlagOpen, 0);
     twfRequireEqualU32(
-        parent_ls->children_count, 2, "last-valid snapshot was not honored at the inclusive freshness deadline");
+        muxChildCount(parent_ls), 2, "last-valid snapshot was not honored at the inclusive freshness deadline");
 
     atomicStoreU64Relaxed(&provider.now_ms, 1101);
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 503, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 503);
-    twfRequireEqualU32(parent_ls->children_count, 2, "stale data did not switch to the fallback ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "stale data did not switch to the fallback ceiling");
 
     GSTATE.system_load = saved_sampler;
     systemLoadSamplerDestroy(&sampler);
@@ -627,12 +625,12 @@ static void caseFreshAbundantUsesButNeverBypassesHardCeiling(void)
     sendFrame(&fixture, parent_l, 601, kMuxFlagOpen, 0);
     sendFrame(&fixture, parent_l, 602, kMuxFlagOpen, 0);
     sendFrame(&fixture, parent_l, 603, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 3, "abundant memory remained at the fallback ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 3, "abundant memory remained at the fallback ceiling");
     fixture.trace.capture_len  = 0;
     const uint32_t init_before = fixture.trace.next_init;
     sendFrame(&fixture, parent_l, 604, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 604);
-    twfRequireEqualU32(parent_ls->children_count, 3, "abundant memory bypassed the hard ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 3, "abundant memory bypassed the hard ceiling");
     twfRequireEqualU32(fixture.trace.next_init, init_before, "hard-ceiling rejection allocated a child");
 
     GSTATE.system_load = saved_sampler;
@@ -664,13 +662,13 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     // Seed only aggregate accounting so the production Open crosses the former limit without huge line allocation.
     atomicStoreRelaxed(&ts->live_children_count, 262144U);
     sendFrame(&fixture, parent_l, 801, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 1, "unlimited aggregate admission rejected a fresh Open");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "unlimited aggregate admission rejected a fresh Open");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        262145U,
                        "production Open retained the former aggregate child ceiling");
     sendFrame(&fixture, parent_l, 802, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 802);
-    twfRequireEqualU32(parent_ls->children_count, 1, "unlimited aggregate admission bypassed the per-parent cap");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "unlimited aggregate admission bypassed the per-parent cap");
 
     ts->limits.max_children = 4;
     provider.result  = kSystemMemoryProviderUnavailable;
@@ -679,16 +677,16 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 803, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 803);
-    twfRequireEqualU32(parent_ls->children_count, 1, "unlimited hard cap bypassed fallback with a larger live count");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "unlimited hard cap bypassed fallback with a larger live count");
 
     // Remove the synthetic accounting before testing real child reclamation and teardown.
     discard atomicSubExplicit(&ts->live_children_count, 262144U, memory_order_relaxed);
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 804, kMuxFlagOpen, 0);
-    twfRequireEqualU32(parent_ls->children_count, 2, "unlimited hard cap did not admit below the fallback ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "unlimited hard cap did not admit below the fallback ceiling");
     sendFrame(&fixture, parent_l, 805, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 805);
-    twfRequireEqualU32(parent_ls->children_count, 2, "unlimited hard cap exceeded the fallback ceiling");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "unlimited hard cap exceeded the fallback ceiling");
 
     provider.result         = kSystemMemoryProviderOk;
     provider.host_available = 150;
@@ -697,7 +695,7 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 806, kMuxFlagOpen, 0);
     requireCloseFrame(&fixture, 806);
-    twfRequireEqualU32(parent_ls->children_count, 2, "unlimited hard cap bypassed memory pressure");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "unlimited hard cap bypassed memory pressure");
 
     provider.host_available = 500;
     atomicStoreU64Relaxed(&provider.now_ms, 1300);
@@ -705,7 +703,7 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 807, kMuxFlagOpen, 0);
     twfRequireEqualU32(
-        parent_ls->children_count, 3, "fresh recovery retained the unlimited hard cap's fallback ceiling");
+        muxChildCount(parent_ls), 3, "fresh recovery retained the unlimited hard cap's fallback ceiling");
     twfRequireEqualU32(fixture.trace.next_init, 3, "unlimited admission initialized a rejected child");
     twfRequire(lineIsAlive(parent_l), "ordinary unlimited admission rejections destroyed the parent");
 
@@ -747,10 +745,8 @@ static void caseChildInitCanDestroyOnlyChild(void)
     sendFrame(&fixture, parent_l, 71, kMuxFlagOpen, 0);
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
     twfRequire(lineIsAlive(parent_l), "child-only Init rejection destroyed the parent");
-    twfRequireEqualU32(parent_ls->children_count, 0, "child-only Init rejection retained its CID entry");
-    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
-                       0,
-                       "child-only Init rejection retained its CID index entry");
+    twfRequireEqualU32(muxChildCount(parent_ls), 0, "child-only Init rejection retained its CID entry");
+    twfRequire(! parent_ls->child_next, "child-only Init rejection retained a sibling link");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        0,
                        "child-only Init rejection retained its reservation");
@@ -1046,7 +1042,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
     else if (close_case == kServiceBlock || lost)
     {
         twfRequire(lineIsAlive(f.service) && ! f.trace.next_payload && ! f.trace.next_finish &&
-                       ! state->children_count && ! lineTunnelIsAttached(f.service, f.mux) &&
+                       ! muxChildCount(state) && ! lineTunnelIsAttached(f.service, f.mux) &&
                        linePayloadParked(f.service, true) && lineQueuedCost(f.service, true).bytes == 5 &&
                        lineQueuedCost(f.service, true).charge == muxChildQueueUsage(state->parent_state).charge &&
                        lineHasCloseDeadline(f.service),
@@ -1069,7 +1065,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
     }
     muxTestSettle();
     twfRequire(f.trace.next_payload == ! lost && f.trace.next_finish == ! lost && f.aborts == lost &&
-                   ! lineIsAlive(f.service) && ! state->children_count &&
+                   ! lineIsAlive(f.service) && ! muxChildCount(state) &&
                    muxChildQueueUsage(state->parent_state).charge == 0,
                "peer Close did not settle the service once");
     requirePendingCloses(state, credit ? 1 : 0);
@@ -1104,7 +1100,10 @@ int main(void)
     caseCreditReplyAndFinishInInit();
     caseCreditWriterDeadline(false);
     caseCreditWriterDeadline(true);
-    caseCreditDetachedFirstRequest();
+    caseCreditDetachedFirstRequest(false);
+    caseCreditDetachedFirstRequest(true);
+    caseCreditDetachedSiblings(false);
+    caseCreditDetachedSiblings(true);
     caseCreditFinishDuringFirstRequest(false);
     caseCreditFinishDuringFirstRequest(true);
     caseCreditPeerCloseAfterBlockedHandoff();

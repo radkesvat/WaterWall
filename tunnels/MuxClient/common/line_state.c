@@ -17,14 +17,12 @@ static void muxclientCheckIdle(tunnel_t *t, line_t *parent_l)
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
-    if (parent->children_count == 0 && muxclientParentShouldCloseWhenIdle(ts, parent))
+    if (muxChildCount(parent) == 0 && muxclientParentShouldCloseWhenIdle(ts, parent))
         muxclientCloseIdleExhaustedParent(parent);
 }
 
 static const mux_role_t muxclientRole = {
     .orientation = kMuxChildrenTowardPrev,
-    .set_blocked = muxclientSetDetachedPaused,
-    .defer       = muxclientDeferChild,
     .loss        = muxclientCloseParent,
     .idle        = muxclientCheckIdle,
     .pong        = muxclientPeerPong,

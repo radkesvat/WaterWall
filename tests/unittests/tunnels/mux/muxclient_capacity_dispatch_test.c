@@ -114,10 +114,6 @@ static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, ui
     ts->limits.max_children                  = 16;
     ts->workers_count                 = 1;
     fixtureBind(fixture);
-    bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
-                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 
     if (mode == kConcurrencyModeFixedConnectionsCount)
     {
@@ -156,9 +152,7 @@ static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
     }
 
     muxclient_tstate_t *ts = tunnelGetState(fixture->mux);
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 0, "MuxClient fixture retained detached children");
-    twfRequire(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge == 0,
-               "MuxClient fixture retained detached bytes");
+    muxDetachedCheck(&ts->worker_states[0].credit.detached);
     muxclientTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     twfRequire(ts->worker_states[0].stall_retired_parents == 0, "shutdown retained stalled-parent accounting");
 
@@ -214,7 +208,7 @@ static void caseCounterParentRetiresOnlyOnNextSelection(void)
                "counter mode selected its retired parent again");
 
     fixtureFinishChild(&fixture, first_child);
-    twfRequireEqualU32(parent_ls->children_count, 1, "counter parent closed before its final child left");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "counter parent closed before its final child left");
     const uint32_t parent_finishes_before = fixture.trace.next_finish;
     fixtureFinishChild(&fixture, second_child);
     twfRequireEqualU32(fixture.trace.next_finish,
@@ -291,7 +285,7 @@ static void caseIdleParentParserRetirement(void)
     line_t             *carrier = parent->l;
     lineRef(carrier);
     fixtureFinishChild(&f, child);
-    twfRequire(lineCanStartWork(carrier, f.mux) && ! parent->children_count && ! tunnelPayloadPending(carrier, true),
+    twfRequire(lineCanStartWork(carrier, f.mux) && ! muxChildCount(parent) && ! tunnelPayloadPending(carrier, true),
                "timer carrier did not remain idle after its last child");
 
     // The parser consumes 64 frames and holds the next read until its own turn.
@@ -335,8 +329,7 @@ static void caseEmbeddedWorkerStates(void)
     muxclient_worker_state_t zero;
     memoryZero(&zero, sizeof(zero));
     muxReactiveWorkerInit(&zero.reactive);
-    bufferbudgetInit(&zero.detached_queue_budget, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-    bufferbudgetInit(&zero.pending_loss_queue_budget, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    muxDetachedInit(&zero.credit.detached, &ts->limits, &ts->memory_budget);
     for (wid_t wid = 0; wid < 4; ++wid)
         twfRequire(memcmp(&ts->worker_states[wid], &zero, sizeof(zero)) == 0,
                    "constructor did not initialize an embedded worker state");
@@ -367,7 +360,7 @@ static void caseHardCapIndependentOfMode(uint8_t mode, const char *case_name)
     muxclient_lstate_t *old_parent   = first_ls->parent;
     line_t             *old_parent_l = old_parent->l;
     twfRequire(second_ls->parent == old_parent, "the first two children did not share the selected parent");
-    twfRequireEqualU32(old_parent->children_count, 2, "the selected parent did not reach the exact hard cap");
+    twfRequireEqualU32(muxChildCount(old_parent), 2, "the selected parent did not reach the exact hard cap");
     twfRequire(! old_parent->selection_retired && ts->worker_states[0].selectable_parent == old_parent_l,
                "the parent retired merely because its second child reached the cap");
 
@@ -379,7 +372,7 @@ static void caseHardCapIndependentOfMode(uint8_t mode, const char *case_name)
                "the third child reused the capped or retired parent");
 
     fixtureFinishChild(&fixture, first_child);
-    twfRequireEqualU32(old_parent->children_count, 1, "closing one old child changed the wrong parent count");
+    twfRequireEqualU32(muxChildCount(old_parent), 1, "closing one old child changed the wrong parent count");
     line_t             *fourth_child = fixtureOpenChild(&fixture);
     muxclient_lstate_t *fourth_ls    = lineGetState(fourth_child, fixture.mux);
     twfRequire(fourth_ls->parent == new_parent && fourth_ls->parent != old_parent,
@@ -415,7 +408,7 @@ static void caseFixedParentsBalanceRejectAndReuse(void)
         twfRequire(parent_l != NULL, "fixed mode left a configured parent slot empty");
         muxclient_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
         twfRequireEqualU32(
-            parent_ls->children_count, 2, "fixed mode did not fill every eligible parent before refusing");
+            muxChildCount(parent_ls), 2, "fixed mode did not fill every eligible parent before refusing");
     }
 
     line_t *rejected = fixtureOpenChild(&fixture);
@@ -427,13 +420,13 @@ static void caseFixedParentsBalanceRejectAndReuse(void)
     line_t             *released_parent   = released_child_ls->parent->l;
     fixtureFinishChild(&fixture, admitted[0]);
     muxclient_lstate_t *released_parent_ls = lineGetState(released_parent, fixture.mux);
-    twfRequireEqualU32(released_parent_ls->children_count, 1, "fixed parent lost more than the closed child");
+    twfRequireEqualU32(muxChildCount(released_parent_ls), 1, "fixed parent lost more than the closed child");
 
     line_t             *replacement    = fixtureOpenChild(&fixture);
     muxclient_lstate_t *replacement_ls = lineGetState(replacement, fixture.mux);
     twfRequire(replacement_ls->parent->l == released_parent,
                "fixed mode did not choose the only parent below its child cap");
-    twfRequireEqualU32(released_parent_ls->children_count, 2, "fixed mode did not reuse released child capacity");
+    twfRequireEqualU32(muxChildCount(released_parent_ls), 2, "fixed mode did not reuse released child capacity");
     twfRequireEqualU32(fixture.trace.next_init, 3, "fixed capacity reuse created another parent");
     fixtureTeardown(&fixture);
 }
@@ -463,7 +456,7 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
     sendParentFrame(&fixture, parent_l, second_cid, kMuxFlagClose, 0);
     twfRequireLineStateZeroed(second, fixture.mux, "server Close retained the indexed borrowed child");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "server Close did not Finish exactly one borrowed child");
-    twfRequireEqualU32(parent_ls->children_count, 2, "server Close changed sibling membership");
+    twfRequireEqualU32(muxChildCount(parent_ls), 2, "server Close changed sibling membership");
     twfRequire(muxFindChildByConnectionId(parent_ls, first_ls->connection_id) == first_ls,
                "server Close removed the first sibling");
     twfRequire(muxFindChildByConnectionId(parent_ls, third_cid) == third_ls, "server Close removed the third sibling");
@@ -568,10 +561,7 @@ static void caseProductionHashDispatchAtScale(void)
         twfRequire(child_ls->connection_id == cid && child_ls->parent == parent_ls, "wrong child association");
         child_ls->open_frame_submitted = true;
     }
-    twfRequireEqualU32(parent_ls->children_count, kClientDispatchChildren, "scalable setup did not publish every CID");
-    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
-                       kClientDispatchChildren,
-                       "scalable setup list/map counts disagree");
+    twfRequireEqualU32(muxChildCount(parent_ls), kClientDispatchChildren, "scalable setup did not publish every CID");
 
     for (uint32_t i = 0; i < kClientDispatchChildren; ++i)
     {
@@ -598,12 +588,17 @@ static void caseProductionHashDispatchAtScale(void)
         ++closed;
     }
     twfRequireEqualU32(fixture.quiet_finishes, closed, "production Close hash dispatch finished the wrong count");
-    twfRequireEqualU32(parent_ls->children_count,
+    twfRequireEqualU32(muxChildCount(parent_ls),
                        kClientDispatchChildren - closed,
                        "production Close hash dispatch changed the wrong membership count");
-    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
-                       kClientDispatchChildren - closed,
-                       "production Close hash dispatch broke list/map agreement");
+    uint32_t remaining = kClientDispatchChildren - closed;
+    for (mux_line_t *child = parent_ls->child_next; child; child = child->child_next)
+    {
+        twfRequire(remaining && muxFindChildByConnectionId(parent_ls, child->connection_id) == child,
+                   "production Close hash dispatch broke list/map agreement");
+        --remaining;
+    }
+    twfRequire(! remaining, "production Close hash dispatch dropped a live sibling");
 
     memoryFree(children);
     fixtureTeardown(&fixture);
@@ -646,7 +641,7 @@ static void shutdownCarrierCleanup(tunnel_t *next, line_t *carrier, line_cleanup
 static void shutdownInitFinish(tunnel_t *t, line_t *parent_l)
 {
     muxclient_lstate_t *parent = lineGetState(parent_l, g_client_fixture->mux);
-    twfRequire(parent->children_count == 1 && parent->child_next != NULL && parent->child_next->parent == parent,
+    twfRequire(muxChildCount(parent) == 1 && parent->child_next != NULL && parent->child_next->parent == parent,
                "carrier Init ran before the first child joined");
     tunnelCloseFrom(t, parent_l);
 }
@@ -785,24 +780,17 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
         states[instance]->flow_control                  = flow_control;
         muxclientTestBind(muxes[instance]);
         chains[instance] = twfChainCreateForWorkers((tunnel_t *[]) {muxes[instance], nexts[instance]}, 2, false, 2);
-        for (wid_t wid = 0; wid < 2; ++wid)
-        {
-            bufferbudgetInit(&states[instance]->worker_states[wid].detached_queue_budget,
-                             (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-            bufferbudgetInit(&states[instance]->worker_states[wid].pending_loss_queue_budget,
-                             (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
-        }
         states[instance]->concurrency_mode              = kConcurrencyModeCounter;
         states[instance]->concurrency_capacity          = UINT32_MAX;
         states[instance]->keepalive                     = true;
         states[instance]->ping_interval_ms              = 1000;
         states[instance]->pong_timeout_ms               = 90000;
+        states[instance]->limits.max_children                  = 16;
         states[instance]->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
         states[instance]->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
         states[instance]->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
         if (flow_control == kMuxCredit)
         {
-            states[instance]->limits.max_children                  = 16;
             states[instance]->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
             states[instance]->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
             states[instance]->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
@@ -1058,7 +1046,7 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
     sbufSetLength(buf, 1);
     tunnelNextUpstreamPayload(f.prev, child, buf);
     fixtureFinishChild(&f, child);
-    twfRequire(lineIsAlive(parent) && parent_state->children_count == 0 && parent_state->parent_state->owned &&
+    twfRequire(lineIsAlive(parent) && muxChildCount(parent_state) == 0 && parent_state->parent_state->owned &&
                    muxOutputCount(&parent_state->parent_state->output) == 2,
                "last-child Finish lost parent output ownership");
     twfRequire(f.trace.next_payload == 0, "final Close bypassed parent Pause");
@@ -1154,7 +1142,7 @@ static void caseParentMemoryBudget(bool fixed)
     line_t *rejected = fixtureOpenChild(&f);
     twfRequire(! lineIsAlive(rejected) && f.trace.next_init == 1 && f.trace.prev_finish == 1 && f.trace.prev_est == 2,
                "budget refusal opened another parent or failed to finish only the new child");
-    twfRequire(lineIsAlive(first) && lineIsAlive(second) && lineIsAlive(carrier) && parent->children_count == 2 &&
+    twfRequire(lineIsAlive(first) && lineIsAlive(second) && lineIsAlive(carrier) && muxChildCount(parent) == 2 &&
                    parent->selection_retired == ! fixed,
                "budget refusal disturbed existing children or changed parent eligibility");
 
@@ -1202,7 +1190,8 @@ int main(void)
     caseCreditPendingSelection(kConcurrencyModeFixedConnectionsCount, false);
     caseCreditPendingSelection(kConcurrencyModeFixedConnectionsCount, true);
     caseCreditSmallerPeer();
-    caseCreditEarlyPause();
+    caseCreditEarlyPause(false);
+    caseCreditEarlyPause(true);
     caseTimerRotationIgnoresWallClock();
     caseIdleParentParserRetirement();
     caseKeepaliveTableAdmission(false);

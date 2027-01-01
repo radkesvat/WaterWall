@@ -135,8 +135,6 @@ static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
     ts->memory_high_watermark_percent     = 85;
     ts->memory_low_watermark_percent      = 75;
     ts->workers_count                     = 1;
-    bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     fixture->next->onLineCleanup = serviceCleanup;
     muxserverTestBind(fixture->mux);
@@ -153,7 +151,7 @@ static void idleFixtureTeardown(muxserver_idle_fixture_t *fixture)
     muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "idle fixture retained a live-child reservation");
-    twfRequireEqualU32(ts->worker_states[0].detached_registry.count, 0, "idle fixture retained a detached child");
+    muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->prev);
@@ -180,7 +178,7 @@ static void requireOpenInventory(muxserver_idle_fixture_t *fixture, uint32_t exp
     if (fixture->parent_l != NULL)
     {
         muxserver_lstate_t *parent = lineGetState(fixture->parent_l, fixture->mux);
-        twfRequireEqualU32(parent->children_count, expected, "wrong parent child count");
+        twfRequireEqualU32(muxChildCount(parent), expected, "wrong parent child count");
     }
 }
 
@@ -189,7 +187,7 @@ static void checkTimerAdmissionReservation(void)
     muxserver_idle_fixture_t *fixture = g_idle_fixture;
     muxserver_tstate_t       *ts      = tunnelGetState(fixture->mux);
     muxserver_lstate_t       *parent  = lineGetState(fixture->parent_l, fixture->mux);
-    twfRequire(atomicLoadRelaxed(&ts->live_children_count) == 1 && parent->children_count == 0 &&
+    twfRequire(atomicLoadRelaxed(&ts->live_children_count) == 1 && muxChildCount(parent) == 0 &&
                    masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 1,
                "idle table admission did not own exactly one unpublished child reservation");
 }
@@ -292,10 +290,9 @@ static void caseNaturalExpiryDetachesBeforeAddressReuse(void)
     twfRequire((uintptr_t) new_ls->l == fixture.expired_address,
                "fixture did not deterministically exercise immediate line-address reuse");
     twfRequire(findChild(&fixture, 101) == NULL, "expired child A remained in the CID map");
-    twfRequireEqualU32(parent_ls->children_count, 1, "natural expiry did not leave exactly child B attached");
-    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
-                       1,
-                       "natural expiry left stale CID index state");
+    twfRequireEqualU32(muxChildCount(parent_ls), 1, "natural expiry did not leave exactly child B attached");
+    twfRequire(parent_ls->child_next == new_ls && ! new_ls->child_next && ! new_ls->child_prev,
+               "natural expiry left stale sibling links");
     twfRequireEqualU32(
         (uint32_t) localidletableGetItemCount(table), 1, "natural expiry did not leave exactly B's idle item");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
@@ -319,7 +316,7 @@ static void caseDrainCallbackSkipsSecondRemoval(void)
     localidletableDrainItems(table);
     twfRequireEqualU32(fixture.trace.prev_payload, 0, "idle drain manufactured a Close frame");
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    twfRequireEqualU32(parent_ls->children_count, 0, "idle drain retained its child");
+    twfRequireEqualU32(muxChildCount(parent_ls), 0, "idle drain retained its child");
     twfRequireEqualU32((uint32_t) localidletableGetItemCount(table), 0, "idle drain retained its item");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "idle drain retained its reservation");
@@ -528,7 +525,7 @@ static void casePayloadAfterWorkerStopCannotReopenInventory(void)
     twfRequire(ts->worker_states[0].child_idle_table == NULL, "post-stop Open recreated the idle table");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "post-stop Open reserved another child");
-    twfRequire(parent->children_count == 0 && tunnelInputBytes(parent->t, parent->l, true) == 0,
+    twfRequire(muxChildCount(parent) == 0 && tunnelInputBytes(parent->t, parent->l, true) == 0,
                "post-stop payload retained a child or input bytes");
     twfRequire(lineIsAlive(fixture.parent_l), "MUX destroyed the borrowed parent");
     twfRequireNoLeakedBuffers();
@@ -573,7 +570,7 @@ static void caseQuiescenceRefusesPayload(bool parent_input, bool paused)
                    muxChildQueueUsage(child->parent->parent_state).charge == 0 &&
                    lineQueuedPayloadCount(child->l, true) == 0,
                "quiesced payload retained child buffers or charge");
-    twfRequire(child->parent->children_count == 1 && tunnelInputBytes(child->parent->t, child->parent->l, true) == 0,
+    twfRequire(muxChildCount(child->parent) == 1 && tunnelInputBytes(child->parent->t, child->parent->l, true) == 0,
                "quiesced payload admitted another child or retained input bytes");
     twfRequire(! lineInputCost(child->l, false).charge, "quiesced writer retained late input");
     idleFixtureTeardown(&fixture);
@@ -658,9 +655,6 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     }
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "worker drain retained slots");
     twfRequire(ts->worker_states[0].child_idle_table == NULL, "worker drain retained idle table");
-    twfRequire(ts->worker_states[0].detached_registry.head == NULL &&
-                   bufferbudgetGetUsage(&ts->worker_states[0].detached_registry.queue_budget).charge == 0,
-               "worker drain retained detached accounting");
     twfRequire(! g_shutdown_sibling, "sibling shutdown cleanup did not run");
     if (reentrant == 2)
     {
@@ -672,8 +666,8 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         muxserver_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
         twfRequire(lineIsAlive(fixture.parent_l) && parent->l == fixture.parent_l,
                    "MUX destroyed borrowed parent or its state before owner Finish");
-        twfRequire(parent->children_count == 0 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
-                       mux_child_map_t_size(&parent->parent_state->child_map) == 0,
+        twfRequire(muxChildCount(parent) == 0 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
+                       ! parent->child_next,
                    "worker drain retained parent membership or charge");
     }
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
@@ -722,12 +716,6 @@ static void caseWorkerDrainIsLocal(void)
     ts->workers_count                 = 2;
     ts->limits                        = muxGetDefaultLimits(kRamProfileM1Memory, false);
     muxserverTestBind(mux);
-    for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
-    {
-        bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
-                         (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    }
     ts->max_live_children             = 2;
     ts->initial_child_idle_timeout_ms = 60000;
     tunnel_chain_t *chain             = twfChainCreateForWorkers((tunnel_t *[]) {prev, mux, next}, 3, false, 2);

@@ -196,9 +196,16 @@ or without a node budget. If the Payload would exceed either bound, the
 child receiving it is aborted. Larger siblings keep their data.
 
 After carrier loss, queued and retained child data stays charged until
-consumption, transfer or cancellation, even with both detached limits disabled. The node
-budget must also cover any later growth of a detached queue. Allow
+consumption, transfer or cancellation. This includes writable queues
+waiting for a turn, even with both detached limits disabled. The node
+budget also covers later growth of a detached Reactive queue. Allow
 separate headroom for temporary processing, pools and other nodes.
+
+The detached limits apply per worker to blocked children. Reactive Mux
+counts a child only while a hold blocks an undelivered Payload. Credit
+Mux counts every paused destination. For example, a paused child with
+only Finish left to send counts toward `detached-child-limit`. Its
+empty packed queue adds zero bytes to `detached-buffer-limit`.
 
 Reactive Mux keeps the entire write reservation until WaterWall releases
 the parent line's outgoing queue budget. A later tunnel can still queue
@@ -423,8 +430,9 @@ zero outside a throttle episode. `parent-child-queue-charge` and
 `parent-input-queue-charge` describe incoming storage. Logging remains optional
 and has no role in flow-control progress.
 
-Use `wire-session-count` to see occupied slots. In Reactive Mux it matches
-`children-count`. In Credit Mux it includes closing records, and
+`children-count` reports live child CIDs on this parent. In Reactive Mux,
+`wire-session-count` matches it. In Credit Mux, `wire-session-count`
+includes closing records even after the child leaves, and
 `childs-read-paused` includes writers waiting for wire credit.
 
 `children-close-pending` counts children still closing. In Reactive Mux
@@ -884,15 +892,15 @@ The current parent line becomes exhausted in one of these ways:
 - timer mode: its age becomes greater than `connection-duration-ms`
 - counter mode: its opened child stream count reaches `connection-capacity`
 - all modes: its concurrent live child count reaches `max-children`
+- in Credit Mux, all negotiated wire slots are in use, including those held by [closing sessions](#credit-mux-limits)
 - fixed connection count mode: cumulative age and CID count do not rotate parents; the live cap and keepalive policy apply
 - absolute hard limit: the parent connection id reaches `4294967295`
 
-An exhausted parent line is not closed immediately. It simply stops accepting new child lines. Existing child streams continue using it until they finish.
-
-When an exhausted parent has no children, `MuxClient` retires it from selection and
-closes it once pending encoded output has been handed off and no send is active.
-A replacement parent can serve new children while the old parent waits for Resume.
-The owned-parent inventory retains the old parent throughout that wait.
+Existing children keep using their parent. A full fixed parent can
+accept new children again when a slot opens. During normal retirement,
+MuxClient waits for pending output to drain and for any closing Credit
+sessions to finish, even after the last child leaves. A replacement
+parent can serve new children while the old parent waits.
 
 Child response lookup uses a per-parent hash index and remains average O(1). A
 server resource-rejection `Close(cid)` finishes only that matching borrowed
@@ -955,7 +963,10 @@ without publishing a partial encoding.
 
 Each child line gets a 32-bit connection id (`cid`). That id is used inside MUX frames so the remote `MuxServer` can map traffic back to the correct child stream.
 
-In timer and counter modes, `MuxClient` keeps one current reusable parent line per worker. The code calls this the unsatisfied line. As long as that parent is still allowed to accept more children, new child lines will join it. If another child arrives while the parent is at `max-children`, the arriving child needs a new parent. The old parent leaves selection and closes after its last child leaves and pending output is handed off.
+In timer and counter modes, MuxClient keeps one selectable parent per
+worker. If that parent is [exhausted](#exhaustion-rules) when a new
+child arrives, MuxClient retires the parent from selection and tries
+to open a replacement. Existing children keep their original parent.
 
 In fixed connection count mode, `MuxClient` keeps `per-worker-connections-count` selectable parent slots per worker. It first prefers non-suspect parents below `max-children`, then uses rendezvous hashing within that health group. Each new child receives a worker-local selection key; each parent has a stable identity for its lifetime. Child count is a hard eligibility cap, not a ranking score. Existing children retain their original parent. If all eligible parents are suspect, selection still uses rendezvous among them. If every selectable parent is full or finishing, the new borrowed child receives Finish; no unbounded wait queue is created.
 
@@ -1005,20 +1016,20 @@ A timer or counter parent that has stopped accepting children stays
 in the worker inventory until its final frames leave the queue. A sealed
 carrier edge excludes it from selection immediately.
 
-A peer Close removes the CID from routing immediately. Ignore later
-Data for that closed CID. Earlier bytes and any pending Init stay ahead
+Reactive Mux removes the CID from routing on peer Close and ignores
+later Data for that CID. Earlier bytes and any pending Init stay ahead
 of Finish at each receiver. A blocked receiver can drain them after
 Unblock. A receiver flushing private output may defer Finish. All of
 this work shares the child's original closing deadline. Losing required
 bytes or running out of time aborts that stream.
 
 When the carrier stops accepting output, Mux stops new associations,
-probes and writes. On carrier loss, detach every sibling before notifying
-any of them. Accepted child data can still drain after the Mux endpoint
-retires. Only a hold that blocks undelivered Payload uses
-blocked-child quota. An empty gate, a Pause alone or a pending
-private flush does not. Writable data still counts against
-[the node budget](#node-memory-budget).
+probes and writes. On carrier loss, Mux detaches every sibling before
+notifying any of them. In Reactive Mux, WaterWall can deliver earlier
+data after the Mux slot retires. In Credit Mux, each surviving child
+drains its packed queue and waits for a writable destination before
+Finish. The [node budget and detached limits](#node-memory-budget)
+apply throughout the drain.
 
 See [parent loss and detached delivery](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/protocols/mux#parent-loss).
 

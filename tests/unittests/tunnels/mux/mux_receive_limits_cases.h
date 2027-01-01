@@ -157,7 +157,7 @@ static void caseCombinedReceivePressure(bool kill_parent, bool exact)
     {
         twfRequire(muxChildQueueUsage(parent->parent_state).charge == (exact ? 3 : 2) * cost &&
                        parent->parent_state->assembly_charge == (exact ? incoming : 0) &&
-                       parent->parent_state->discard_frame == ! exact && parent->children_count == (exact ? 3 : 2),
+                       parent->parent_state->discard_frame == ! exact && muxChildCount(parent) == (exact ? 3 : 2),
                    "assembly changed an unrelated child charge or kept the lost suffix");
         if (! exact)
         {
@@ -216,7 +216,7 @@ static void caseThousandsOfChildren(void)
             lineRef(child);
             ((pq_state_t *) lineGetState(child, f.mux))->open_frame_submitted = true;
         }
-        twfRequire(parent->children_count == 2500 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
+        twfRequire(muxChildCount(parent) == 2500 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
                        muxOutputCharge(&parent->parent_state->output) == 0 &&
                        parent->parent_state->assembly_charge == 0,
                    "idle children acquired queue charges");

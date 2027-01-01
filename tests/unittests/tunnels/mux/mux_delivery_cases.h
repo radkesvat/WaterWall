@@ -190,7 +190,7 @@ static void caseArrivalBudget(bool node_budget, bool child_limit, bool parent_li
         ! lineIsAlive(f.child_l) && f.child_l->aborting == fail && grant.commits == (unsigned) ! fail &&
             grant.settlements == 1 && grant.delivered == ! fail && admitted && pqAdmittedBytes == (fail ? 0U : 4098U) &&
             f.trace.next_finish + f.trace.prev_finish == (unsigned) ! fail && lineIsAlive(older) &&
-            lineIsAlive(sibling) && parent->children_count == 2 && bufferbudgetGetUsage(budget).charge == 2 * medium,
+            lineIsAlive(sibling) && muxChildCount(parent) == 2 && bufferbudgetGetUsage(budget).charge == 2 * medium,
         "the queued grant, Data and ordered Finish did not settle once on the selected child");
     if (node_budget)
         twfRequire(atomicLoadU64Relaxed(&ts->memory_budget.used) == ts->memory_budget.parent_charge,
@@ -233,7 +233,7 @@ static void caseChildControlLimit(bool overflow_control)
     wloopLeaveOperation(f.env.loop);
     muxTestSettle();
     twfRequire(! lineIsAlive(f.child_l) && ! frameCost(f.child_l).charge && lineIsAlive(sibling) &&
-                   pqControls.delivered == 2 && parent->children_count == 1 &&
+                   pqControls.delivered == 2 && muxChildCount(parent) == 1 &&
                    muxChildQueueUsage(parent->parent_state).charge == cost &&
                    atomicLoadU64Relaxed(&ts->memory_budget.used) == ts->memory_budget.parent_charge,
                "a canceled control ran or sibling delivery lost its reservation");
@@ -319,7 +319,7 @@ static void casePeerCloseBatch(bool lose_parent)
     const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(deadline && ! lineTunnelIsAttached(f.child_l, f.mux) &&
                    ! muxFindChildByConnectionId(parent, kTestChildCid) && lineIsAlive(sibling) &&
-                   parent->children_count == 1 && ! pqHeld(sibling) && ! pqDeliveries && pqChildDeliveries(&f) == 1 &&
+                   muxChildCount(parent) == 1 && ! pqHeld(sibling) && ! pqDeliveries && pqChildDeliveries(&f) == 1 &&
                    f.trace.capture_len == 17 && frameQueued(f.child_l) == 1 && frameCost(f.child_l).bytes == 11 &&
                    frameCost(f.child_l).charge == cost && muxChildQueueUsage(parent->parent_state).charge == cost,
                "late Data, a control or Close overtook the blocked prefix or affected a sibling");

@@ -3,11 +3,7 @@
 void muxDeferredCloseAdd(mux_deferred_closes_t *queue, mux_deferred_close_t *item, line_t *line)
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
-    if (item->line != NULL)
-    {
-        assert(item->line == line);
-        return;
-    }
+    assert(item->line == NULL);
 
     lineRef(line);
     item->line = line;
@@ -47,12 +43,12 @@ void muxDeferredCloseRemove(mux_deferred_closes_t *queue, mux_deferred_close_t *
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
-void muxCloseSingleChild(tunnel_t *t, line_t *line, MuxDeferredCloseFn deliver)
+void muxCloseSingleChild(tunnel_t *t, line_t *line)
 {
     if (wloopIsQuiescing(getCurrentWorkerLoop()))
         tunnelFailLine(t, line);
     else if (tunnelDispatchAdmitCallback(line, t))
-        deliver(t, line);
+        muxDeliverDetachedChild(t, line);
     lineUnref(line);
 }
 
@@ -65,7 +61,7 @@ typedef struct
 static void deliverChild(void *userdata)
 {
     mux_child_turn_t *turn = userdata;
-    turn->queue->deliver(turn->queue->tunnel, turn->line);
+    muxDeliverDetachedChild(turn->queue->tunnel, turn->line);
 }
 
 static void muxDeferredClosesOnWake(void *userdata)
@@ -93,15 +89,14 @@ static void muxDeferredClosesOnWake(void *userdata)
         lineUnref(line);
     }
     queue->running = false;
-    muxDeferredClosesSchedule(queue, queue->tunnel, getCurrentWorkerWID(), queue->deliver);
+    muxDeferredClosesSchedule(queue, queue->tunnel, getCurrentWorkerWID());
 }
 
-void muxDeferredClosesSchedule(mux_deferred_closes_t *queue, tunnel_t *t, wid_t wid, MuxDeferredCloseFn deliver)
+void muxDeferredClosesSchedule(mux_deferred_closes_t *queue, tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
-    assert(queue->tunnel == NULL || (queue->tunnel == t && queue->deliver == deliver));
-    queue->tunnel  = t;
-    queue->deliver = deliver;
+    assert(queue->tunnel == NULL || queue->tunnel == t);
+    queue->tunnel = t;
     if (queue->head == NULL || wloopDeferPending(&queue->wakeup) || queue->running)
         return;
 

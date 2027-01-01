@@ -34,5 +34,5 @@ void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
 
     // The writer gate is already in place for a producer that writes from Est.
     tunnelPrevDownstreamEst(t, child_l);
-    muxclientSyncChildSource(t, child_ls);
+    muxSyncChildSource(child_ls);
 }

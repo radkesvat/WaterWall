@@ -17,8 +17,6 @@ static void releaseServiceSlot(tunnel_t *t)
 static const mux_role_t muxserverRole = {
     .release_slot = releaseServiceSlot,
     .orientation  = kMuxChildrenTowardNext,
-    .set_blocked  = muxserverSetDetachedPaused,
-    .defer        = muxserverDeferChild,
     .loss         = muxserverCloseParent,
     .activity     = muxserverChildActivity,
     .open         = muxserverOpenChild,
@@ -55,12 +53,6 @@ void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls)
     if (ls->is_child)
     {
         muxserver_worker_state_t *worker = muxserverGetWorkerState(t, ls->l);
-        muxDeferredCloseRemove(&worker->deferred_closes, &ls->deferred_close);
-        if (UNLIKELY(ls->detached_registered || ls->detached_prev || ls->detached_next))
-        {
-            LOGF("MuxServer: destroying a child still registered as detached");
-            abortProgramNow(1);
-        }
         if (ls->child_idle_item)
         {
             if (UNLIKELY(! worker->child_idle_table ||

@@ -31,7 +31,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
              (unsigned int) cid,
              (unsigned int) lineGetWID(parent_l),
              reason,
-             parent_ls->children_count,
+             muxChildCount(parent_ls),
              ts->limits.max_children,
              (unsigned int) atomicLoadRelaxed(&ts->live_children_count),
              aggregate_limit,
@@ -65,7 +65,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
 
     const wid_t wid = lineGetWID(parent_l);
 
-    if (parent_ls->children_count >= ts->limits.max_children)
+    if (muxChildCount(parent_ls) >= ts->limits.max_children)
     {
         rejectFreshOpen(
             t, parent_l, parent_ls, cid, "per-parent live-child limit reached", ts->max_live_children, false);
@@ -126,7 +126,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     tunnelNextUpstreamInit(t, child_l);
     if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
     {
-        muxserverSyncChildSource(t, new_child_ls);
+        muxSyncChildSource(new_child_ls);
         muxWatchChild(new_child_ls);
     }
     lineUnref(child_l);

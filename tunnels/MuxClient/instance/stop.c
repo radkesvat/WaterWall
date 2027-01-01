@@ -12,9 +12,7 @@ void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         LOGF("MuxClient: invalid worker %d during quiescence", (int) wid);
         abortProgramNow(1);
     }
-    muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
-    if (ts->flow_control == kMuxCredit)
-        muxCreditQuiesce(&ts->worker_states[wid].credit);
+    muxCreditQuiesce(&ts->worker_states[wid].credit);
     local_idle_table_t *table        = ts->worker_states[wid].keepalive_table;
     if (table != NULL)
     {
@@ -32,7 +30,7 @@ void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     // owned carrier synchronously, including idle and unselectable ones.
     while (worker->owned_parents)
         tunnelFailLine(t, worker->owned_parents->l);
-    muxDeferredClosesStop(&worker->deferred_closes);
+    muxDeferredClosesStop(&worker->credit.detached.closes);
     local_idle_table_t *table = worker->keepalive_table;
     if (table != NULL)
     {

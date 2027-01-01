@@ -1,7 +1,6 @@
 #pragma once
 
 #include "MuxCommon/credit/parent.h"
-#include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_settings.h"
 #include "MuxCommon/reactive/encode.h"
 #include "MuxCommon/reactive/pressure.h"
@@ -21,24 +20,13 @@ typedef struct mux_writer_wait_s mux_writer_wait_t;
 typedef enum
 {
     kMuxChildCloseOpen,
-    kMuxChildCloseParentGonePending,
-    kMuxChildCloseParentGoneDraining,
+    kMuxChildCloseDetached,
     kMuxChildCloseLocalPending,
 } mux_child_close_state_t;
 
-typedef enum
-{
-    kMuxChildDrainBlocked,
-    kMuxChildDrainReadyToFinish,
-} mux_child_drain_result_t;
-
-/* The two endpoints use the same queues and pumps. Only the endpoint
- * knows how to retire its own lines and schedule sibling notifications. */
 typedef struct mux_role_s
 {
     mux_orientation_t orientation;
-    void (*set_blocked)(tunnel_t *, mux_line_t *child, bool blocked);
-    void (*defer)(tunnel_t *, mux_line_t *child);
     void (*loss)(tunnel_t *, line_t *parent);
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t); // Server only.
     void (*activity)(tunnel_t *, line_t *child);
@@ -105,23 +93,28 @@ struct mux_line_s
     buffer_queue_t           packed; // Credit Mux only.
     mux_receive_binding_t   *binding;
     mux_writer_wait_t       *writer;
-    mux_line_t              *detached_prev, *detached_next;
+    mux_detached_t          *detached; // Owns this Credit child's drain after carrier loss.
     local_idle_item_t       *child_idle_item;
-    uint64_t                creation_epoch;
-    mux_cid_t               connection_id;
-    mux_child_close_state_t close_state;
-    uint32_t                children_count;
-    bool                    is_child : 1;
+    uint64_t                 creation_epoch;
+    mux_cid_t                connection_id;
+    mux_child_close_state_t  close_state;
+    bool                     is_child : 1;
     bool                     detached_blocked : 1; // Packed Credit child owns a blocked quota entry.
-    bool                    flow_paused_sent : 1;
-    bool                    parent_finishing : 1;
+    bool                     flow_paused_sent : 1;
+    bool                     parent_finishing : 1;
     bool                     open_frame_submitted : 1;
-    bool                    selection_retired : 1;
-    bool                    first_data_delivered : 1;
-    bool                    detached_registered : 1;
-    bool                    child_slot_reserved : 1;
-    bool                    child_has_payload_activity : 1;
+    bool                     selection_retired : 1;
+    bool                     first_data_delivered : 1;
+    bool                     child_slot_reserved : 1;
+    bool                     child_has_payload_activity : 1;
 };
+
+/* Only live children are indexed. A Credit session can outlive its child. */
+static inline uint32_t muxChildCount(const mux_line_t *parent)
+{
+    assert(! parent->is_child && parent->parent_state);
+    return (uint32_t) mux_child_map_t_size(&parent->parent_state->child_map);
+}
 
 static inline bool muxToCarrierUpstream(const mux_line_t *parent)
 {
@@ -150,8 +143,14 @@ void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_b
                    bool adaptive);
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
 void muxLogParentStats(mux_line_t *parent, uint8_t flow_control, uint8_t selector_source, bool adaptive_window);
-void muxFinishParentInput(mux_line_t *parent);
-void muxProtocolProgress(tunnel_t *t, line_t *line);
+
+/* Carrier input is downstream on MuxClient and upstream on MuxServer.
+ * Child input and staged Reactive output use the opposite direction. */
+input_result_t muxParentPayload(tunnel_t *t, line_t *line, input_t *input);
+void           muxParentFinish(tunnel_t *t, line_t *line);
+input_result_t muxChildPayload(tunnel_t *t, line_t *line, input_t *input);
+void           muxChildFinish(tunnel_t *t, line_t *line);
+void           muxProtocolProgress(tunnel_t *t, line_t *line);
 
 void                 muxIndexChild(mux_line_t *parent, mux_line_t *child);
 WW_MUST_USE bool     muxJoinConnection(mux_line_t *parent, mux_line_t *child);
@@ -159,9 +158,10 @@ buffer_budget_cost_t muxChildQueueUsage(const mux_parent_state_t *state);
 // Parent loss preserves decoded input for the detached drain. Child
 // retirement also settles its Credit session and releases the input FIFO.
 void        muxLeaveConnection(mux_line_t *child);
-void        muxCleanupAssociation(mux_line_t *child, line_cleanup_reason_t reason);
+void        muxCleanupChild(mux_line_t *child, line_cleanup_reason_t reason);
 mux_line_t *muxFindChildByConnectionId(mux_line_t *parent, mux_cid_t cid);
 
+void muxSyncChildSource(mux_line_t *child);
 void muxWatchChild(mux_line_t *child);
 void muxWaitForConsumer(mux_line_t *child, bool upstream);
 void muxReactivePeerPressure(mux_line_t *child, bool paused);
@@ -196,9 +196,8 @@ void muxReactiveReleaseInput(mux_parent_state_t *state);
 bool muxReactiveHasPendingData(const mux_line_t *child);
 void muxReactiveRevisit(mux_line_t *child, bool upstream);
 
-/* After muxMemoryDetachQueues(), detach each Credit child before notifying
- * any sibling. Only a surviving queue needs rebinding for the drain. */
-WW_MUST_USE bool         muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget);
-/* Recheck the reader before each detached turn. Return on false after a close or Abort request. */
-WW_MUST_USE bool         muxBeginCreditDrain(mux_line_t *child);
-mux_child_drain_result_t muxDrainPacked(mux_line_t *child, mux_memory_budget_t *budget);
+/* Detach all siblings before delivery. A sole child returns with one reference
+ * for muxCloseSingleChild() after the parent releases its state. */
+WW_MUST_USE line_t *muxDetachCreditParent(mux_line_t *parent);
+void                muxDetachedProgress(mux_line_t *child);
+void                muxReleaseDetachedChild(mux_line_t *child);
