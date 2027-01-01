@@ -10,6 +10,10 @@
 #error "wwapi.h must not include logging headers or select a logger"
 #endif
 
+#if defined(X509_NAME) || defined(PKCS7_SIGNER_INFO)
+#error "wwapi.h must leave BoringSSL type names free of Windows macros"
+#endif
+
 _Static_assert(_Generic(((tunnel_t *) 0)->fnPayloadU,
                    input_result_t (*)(tunnel_t *, line_t *, input_t *): 1,
                    default: 0),

@@ -4,13 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* NetIO declarations depend on the Winsock address types. */
+/* Only NET_LUID is needed here. MinGW's IP Helper headers would expose
+ * WinCrypt macros such as X509_NAME to every node through wwapi.h. */
 // clang-format off
 #include <winsock2.h>
 #include <windows.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
-#include <netioapi.h>
+#include <ifdef.h>
 // clang-format on
 
 #define WW_KILL_SWITCH_MESSAGE_MAGIC UINT32_C(0x574b5331)

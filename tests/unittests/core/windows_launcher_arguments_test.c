@@ -16,6 +16,13 @@
 #include "../../../core/launcher/launcher_windows.c"
 #include <shellapi.h>
 
+/* Declare the route types and APIs before substituting the fixture functions. */
+// clang-format off
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+// clang-format on
+
 const unsigned char waterwallPackedBytes[] = {0};
 const size_t        waterwallPackedLength  = 1;
 const uint64_t      waterwallRuntimeLength = 1;

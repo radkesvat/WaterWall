@@ -2,6 +2,13 @@
 
 #include "../windows_kill_switch_control.h"
 
+/* NetIO declarations depend on the Winsock address types. */
+// clang-format off
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+// clang-format on
+
 static inline bool tunWindowsPhysicalInterfaceUp(const MIB_IF_ROW2 *row)
 {
     return row->InterfaceLuid.Value != 0 && row->InterfaceIndex != 0 &&
