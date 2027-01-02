@@ -1,6 +1,7 @@
 /* CTest: waterwall.connectiontopackets_handoff_unit.
- * Bounded in-memory dispatch fixture: byte/entry refusal, delivery, cancellation,
- * stale flow/shutdown, and custom-pbuf retention through tunnel destruction. */
+ * Bounded in-memory dispatch fixture: first TCP output at the minimum byte
+ * budget, entry refusal, delivery, cancellation, stale flow/shutdown, and
+ * custom-pbuf retention through tunnel destruction. */
 #include "ConnectionToPackets/structure.h"
 #include "capacity.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
@@ -220,12 +221,8 @@ static err_t recoveryNetifInit(struct netif *netif)
     return ERR_OK;
 }
 
-static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *worker)
+static struct tcp_pcb *openTcpPeer(ctp_netif_ctx_t *ctx)
 {
-    ctp_tstate_t *state   = tunnelGetState(t);
-    state->handoff_budget = ctpHandoffBudgetCreate(16384, 32);
-    ww_lwip_engine_t *previous;
-    twfRequire(wwLwipEngineEnter(ctx->engine, &previous), "recovery engine entry");
     ip4_addr_t local, mask, gateway;
     IP4_ADDR(&local, 10, 0, 0, 1);
     IP4_ADDR(&mask, 255, 255, 255, 0);
@@ -240,12 +237,111 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     twfRequire(pcb != NULL && tcp_bind_netif_checked(pcb, &ctx->netif) == ERR_OK &&
                    tcp_connect(pcb, &peer, 80, NULL) == ERR_OK,
                "recovery TCP open");
-    uint8_t packet[40];
+    uint8_t packet[44];
     makeAck(packet, pcb->local_port, 100, pcb->snd_nxt, TCP_SYN | TCP_ACK);
+    PUT_BE16(packet + 2, sizeof(packet));
+    packet[32] = 0x60;
+    PUT_BE16(packet + 34, 2 * TCP_MSS);
+    packet[40] = 2;
+    packet[41] = 4;
+    PUT_BE16(packet + 42, TCP_MSS);
+    twfRequire(calcFullPacketChecksum(packet, sizeof(packet)), "MSS option checksum");
     struct pbuf *input = pbuf_alloc(PBUF_RAW, sizeof(packet), PBUF_POOL);
     twfRequire(input != NULL && pbuf_take(input, packet, sizeof(packet)) == ERR_OK, "recovery SYN ACK storage");
-    twfRequire(wwLwipEngineInput(ctx->engine, input, &ctx->netif) == ERR_OK && pcb->state == ESTABLISHED,
+    twfRequire(wwLwipEngineInput(ctx->engine, input, &ctx->netif) == ERR_OK && pcb->state == ESTABLISHED &&
+                   pcb->mss == TCP_MSS,
                "recovery TCP handshake");
+    tcp_nagle_disable(pcb);
+    return pcb;
+}
+
+static void queueAck(tunnel_t *t, worker_t *worker, const uint8_t packet[40])
+{
+    ctp_tstate_t *state = tunnelGetState(t);
+    real_input = flow_alive = true;
+    IP4_ADDR(&state->source_ip, 10, 0, 0, 1);
+    sbuf_t *buf = bufferpoolGetSmallBuffer(worker->buffer_pool);
+    sbufSetLength(buf, 40);
+    memoryCopy(sbufGetMutablePtr(buf), packet, 40);
+    tunnelPrevDownstreamPayload(t->next, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), buf);
+    twfRequire(queued_count == 1, "ACK queue admission");
+}
+
+static void caseFirstWrite(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *worker)
+{
+    twfSetCase("CTP can publish the first TCP segment under minimum memory");
+    ctp_tstate_t *state   = tunnelGetState(t);
+    state->handoff_budget = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
+    twfRequire(state->handoff_budget != NULL, "output budget creation");
+    ww_lwip_engine_t *previous;
+    twfRequire(wwLwipEngineEnter(ctx->engine, &previous), "first write engine entry");
+    twfRequire(ctpHandoffPrepareTcp(state->handoff_budget, 1500, bufferpoolGetLargeBufferPadding(worker->buffer_pool)),
+               "TCP output reservation");
+    struct tcp_pcb *pcb = openTcpPeer(ctx);
+    ctx->netif.output   = ctpNetifOutput;
+    // Both attached and detached writers fill the send queue before tcp_output.
+    static const uint8_t data[UINT16_MAX] = {0x5a};
+    uint32_t             written          = 0;
+    while (written < WW_LWIP_MIN_MEMORY_BUDGET)
+    {
+        uint16_t accepted;
+        err_t    result = wwLwipBridgeWritePrefix(pcb, data, sizeof(data), &accepted);
+        if (result == ERR_MEM)
+            break;
+        twfRequire(result == ERR_OK && accepted != 0, "unexpected TCP write refusal");
+        written += accepted;
+    }
+    twfRequire(written >= TCP_MSS && written < WW_LWIP_MIN_MEMORY_BUDGET && pcb->unacked == NULL,
+               "fixture did not exhaust allocation capacity before output");
+    discard tcp_output(pcb);
+    twfRequire(queued_count > 0 && pcb->unacked && pcb->unsent && ! state->handoff_budget->recovery_entries,
+               "first TCP write left no ordinary packet to acknowledge");
+    const uint32_t      ack        = pcb->snd_nxt;
+    const tcpwnd_size_t before_ack = pcb->snd_buf;
+    uint8_t             packet[40];
+    makeAck(packet, pcb->local_port, 101, ack, TCP_ACK);
+    wwLwipEngineLeave(ctx->engine, previous);
+
+    while (queued_count)
+    {
+        expected_output_buffer = queued[0].args[1];
+        expected_output_length = sbufGetLength(expected_output_buffer);
+        twfRequire(expected_output_length == 1500, "first flight did not use full sized segments");
+        memoryCopy(expected_output_bytes, sbufGetRawPtr(expected_output_buffer), expected_output_length);
+        if (output_deliveries == 0)
+            twfRequire(memcmp(expected_output_bytes + IP_HLEN + TCP_HLEN, data, TCP_MSS) == 0,
+                       "first packet changed the payload");
+        settle(worker, false);
+    }
+    queueAck(t, worker, packet);
+    settle(worker, false);
+    real_input = false;
+    twfRequire(wwLwipEngineEnter(ctx->engine, &previous), "first write cleanup entry");
+    twfRequire(pcb->snd_buf > before_ack && pcb->lastack == ack, "first ACK did not restore TCP send credit");
+    ctx->netif.output = discardTcpOutput;
+    tcp_abort(pcb);
+    netif_remove(&ctx->netif);
+    wwLwipEngineLeave(ctx->engine, previous);
+    ctpHandoffBudgetDetach(state->handoff_budget);
+    state->handoff_budget = NULL;
+    while (queued_count)
+        settle(worker, true);
+    ww_lwip_capacity_snapshot_t snapshot;
+    wwLwipCapacitySnapshot(&snapshot, NULL, 0);
+    twfRequire(! snapshot.external_bytes && snapshot.peak_reserved_bytes <= snapshot.config.memory_budget,
+               "first write leaked capacity or exceeded the shared budget");
+    output_deliveries      = 0;
+    expected_output_length = 64;
+}
+
+static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *worker)
+{
+    ctp_tstate_t *state   = tunnelGetState(t);
+    state->handoff_budget = ctpHandoffBudgetCreate(16384, 32);
+    ww_lwip_engine_t *previous;
+    twfRequire(wwLwipEngineEnter(ctx->engine, &previous), "recovery engine entry");
+    struct tcp_pcb     *pcb = openTcpPeer(ctx);
+    uint8_t             packet[40];
     const tcpwnd_size_t original_send_space = pcb->snd_buf;
     uint8_t             payload[512]        = {1};
     twfRequire(tcp_write(pcb, payload, sizeof(payload), TCP_WRITE_FLAG_COPY) == ERR_OK && tcp_output(pcb) == ERR_OK &&
@@ -301,13 +397,7 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     }
     output_deliveries      = saved_deliveries;
     expected_output_length = 64;
-    real_input = flow_alive = true;
-    state->source_ip        = local;
-    sbuf_t *ack_buffer      = bufferpoolGetBestFit(worker->buffer_pool, sizeof(packet), 0);
-    sbufSetLength(ack_buffer, sizeof(packet));
-    memoryCopy(sbufGetMutablePtr(ack_buffer), packet, sizeof(packet));
-    tunnelPrevDownstreamPayload(t->next, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), ack_buffer);
-    twfRequire(queued_count == 1, "recovery ACK queue admission");
+    queueAck(t, worker, packet);
     const ctp_inject_msg_t *msg = queued[0].args[0];
     twfRequire(msg->recovery_reserved, "ACK did not use reserved compact storage");
     settle(worker, false);
@@ -318,7 +408,7 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     twfRequire(snapshot.external_recovery_bytes == 0 && snapshot.reserved_bytes <= snapshot.config.memory_budget,
                "ACK recovery leaked its quota or exceeded aggregate budget");
     wwLwipCapacityReleaseExternal(ordinary_fill);
-    ctpHandoffRelease(state->handoff_budget, local_fill);
+    ctpHandoffReleaseOutput(state->handoff_budget, local_fill, false);
     requireEmpty(state->handoff_budget);
     ctpHandoffBudgetDetach(state->handoff_budget);
     state->handoff_budget = NULL;
@@ -346,7 +436,7 @@ static void *reserveConcurrently(void *arg)
     result = pthread_barrier_wait(thread->barrier);
     twfRequire(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD, "release barrier failed");
     if (thread->admitted)
-        ctpHandoffRelease(thread->budget, 64);
+        ctpHandoffReleaseIngress(thread->budget, 64, false);
     return NULL;
 }
 
@@ -375,7 +465,7 @@ static void caseConcurrentQuota(void)
 
 static void caseProcessQuota(void)
 {
-    ctp_handoff_budget_t       *budget = ctpHandoffBudgetCreate(64, 1);
+    ctp_handoff_budget_t       *budget = ctpHandoffBudgetCreate(4096, 2);
     ww_lwip_capacity_snapshot_t before, after;
     wwLwipCapacitySnapshot(&before, NULL, 0);
     const size_t charge =
@@ -387,21 +477,59 @@ static void caseProcessQuota(void)
     wwLwipCapacitySnapshot(&after, NULL, 0);
     twfRequire(budget->bytes == 0 && budget->entries == 0 && after.external_refusals == before.external_refusals + 1,
                "global refusal leaked local quota or omitted its counter");
+    twfRequire(! ctpHandoffPrepareTcp(budget, 1500, 64), "TCP opened without output credit under global pressure");
     wwLwipCapacityReleaseExternal(charge);
     twfRequire(ctpHandoffReserveIngress(budget, 64, false, &recovery_reserved) && ! recovery_reserved,
                "handoff did not recover after global pressure");
-    ctpHandoffRelease(budget, 64);
+    ctpHandoffReleaseIngress(budget, 64, false);
     requireEmpty(budget);
     ctpHandoffBudgetDetach(budget);
+}
+
+static void caseOutputCredit(void)
+{
+    twfSetCase("CTP shares one output allowance across TCP opens and releases in any order");
+    size_t capacity, packet;
+    twfRequire(sbufTryComputeCapacity(1500, 64, &capacity) && sbufTryComputeQueueCharge(capacity, &packet),
+               "output geometry");
+    ctp_handoff_budget_t *budget = ctpHandoffBudgetCreate(packet + 256, 2);
+    bool                  recovery;
+    twfRequire(budget && ctpHandoffReserveIngress(budget, 256, false, &recovery), "initial return packet");
+    twfRequire(! ctpHandoffPrepareTcp(budget, 1500, 128) && ctpHandoffPrepareTcp(budget, 1500, 64) &&
+                   ctpHandoffPrepareTcp(budget, 1500, 64),
+               "local output reservation or retry");
+    ctpHandoffReleaseIngress(budget, 256, false);
+    twfRequire(ctpHandoffReserveIngress(budget, 128, false, &recovery) &&
+                   ! ctpHandoffReserveIngress(budget, 1, false, &recovery) &&
+                   ctpHandoffReserveOutput(budget, packet, false, &recovery) && ! recovery,
+               "return traffic took the last output allocation");
+    ctpHandoffReleaseIngress(budget, 128, false);
+    twfRequire(ctpHandoffReserveOutput(budget, 128, false, &recovery), "second packet admission");
+    ww_lwip_capacity_snapshot_t usage;
+    wwLwipCapacitySnapshot(&usage, NULL, 0);
+    twfRequire(usage.external_bytes == packet + 128, "ordinary output was charged twice");
+    ctpHandoffReleaseOutput(budget, packet, false);
+    wwLwipCapacitySnapshot(&usage, NULL, 0);
+    twfRequire(usage.external_bytes == packet && ! ctpHandoffReserveIngress(budget, 257, false, &recovery),
+               "a smaller queued packet exposed unused output credit to ingress");
+    ctpHandoffBudgetDetach(budget);
+    wwLwipCapacitySnapshot(&usage, NULL, 0);
+    twfRequire(usage.external_bytes == 128, "detach changed the outstanding packet charge");
+    ctpHandoffReleaseOutput(budget, 128, false);
+    wwLwipCapacitySnapshot(&usage, NULL, 0);
+    twfRequire(usage.external_bytes == 0, "last output leaked shared capacity");
 }
 
 int main(void)
 {
     twfSetCase("CTP shared handoff admission and all terminal ownership paths");
     twfRequire(lwipTestRuntimeInitialize(), "lwIP fixture initialization failed");
+    const ww_lwip_capacity_config_t limits = {WW_LWIP_MIN_MEMORY_BUDGET, 32, 32, 8, 65536, 256};
+    wwLwipCapacityConfigure(&limits);
     wwLwipEngineSharedInit();
     caseConcurrentQuota();
     caseProcessQuota();
+    caseOutputCredit();
     caseRecoveryClassifier();
     twf_worker_env_t env;
     twfWorkerEnvSetupWithSmallBuffers(&env, 4096, 1024, 64);
@@ -424,6 +552,8 @@ int main(void)
     state->netifs_count       = 1;
 
     ctpTunnelOnStart(t);
+    caseFirstWrite(t, &ctx, &env.worker);
+    twfSetCase("CTP shared handoff admission and all terminal ownership paths");
     caseRecoveryAckDrains(t, &ctx, &env.worker);
 
     const size_t emit_charge = kCpuLineCacheSize + 64U + sizeof(sbuf_t) + kSbufAllocationAlignment;

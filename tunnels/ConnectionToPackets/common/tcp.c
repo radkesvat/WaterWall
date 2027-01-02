@@ -119,6 +119,13 @@ bool ctpTcpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
         goto done;
     }
 
+    if (! ctpHandoffPrepareTcp(
+            ts->handoff_budget, ctx->netif.mtu, bufferpoolGetLargeBufferPadding(lineGetBufferPool(l))))
+    {
+        LOGE("ConnectionToPackets: refusing TCP flow: insufficient capacity for packet output");
+        goto done;
+    }
+
     pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
     if (pcb == NULL)
     {

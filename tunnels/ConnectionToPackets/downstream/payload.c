@@ -62,10 +62,7 @@ static void ctpInjectMessageDestroy(void *payload)
     const size_t          charge            = msg->charge;
     const bool            recovery_reserved = msg->recovery_reserved;
     memoryFreeAligned(msg);
-    if (recovery_reserved)
-        ctpHandoffReleaseRecovery(budget, charge);
-    else
-        ctpHandoffRelease(budget, charge);
+    ctpHandoffReleaseIngress(budget, charge, recovery_reserved);
 }
 
 /*

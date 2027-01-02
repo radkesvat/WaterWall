@@ -11,21 +11,13 @@
  * worker is the caller, so the boundary holds unconditionally. The same buffer
  * transfers onward; no lwIP storage escapes, and cancellation needs no pool.
  */
-static void ctpReleaseOutput(ctp_handoff_budget_t *budget, bool recovery, size_t charge)
-{
-    if (recovery)
-        ctpHandoffReleaseRecovery(budget, charge);
-    else
-        ctpHandoffRelease(budget, charge);
-}
-
 static void ctpEmitPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard reason;
     discard arg1;
     const size_t charge = sbufGetAllocationCharge(arg2);
     sbufDestroy(arg2);
-    ctpReleaseOutput(arg3, false, charge);
+    ctpHandoffReleaseOutput(arg3, charge, false);
 }
 
 static void ctpEmitRecoveryPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
@@ -34,13 +26,13 @@ static void ctpEmitRecoveryPacketCleanup(void *arg1, void *arg2, void *arg3, wor
     discard arg1;
     const size_t charge = sbufGetAllocationCharge(arg2);
     sbufDestroy(arg2);
-    ctpReleaseOutput(arg3, true, charge);
+    ctpHandoffReleaseOutput(arg3, charge, true);
 }
 
 static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *buf, ctp_handoff_budget_t *budget,
                                        bool recovery)
 {
-    ctpReleaseOutput(budget, recovery, sbufGetAllocationCharge(buf));
+    ctpHandoffReleaseOutput(budget, sbufGetAllocationCharge(buf), recovery);
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
     if (UNLIKELY(packet_line == NULL || ! ctpTunnelAccepting(t)))
     {
@@ -300,5 +292,9 @@ void ctpDestroyLwipResources(tunnel_t *t)
         ts->tomb_head = ts->tomb_count = 0;
         rwlockWriteUnlock(&ts->flows_lock);
     }
+    /* Stop precedes shared lwIP finalization. Pending messages retain their
+     * exact charges independently until worker teardown settles them. */
+    ctpHandoffBudgetDetach(ts->handoff_budget);
+    ts->handoff_budget           = NULL;
     ts->lwip_resources_destroyed = true;
 }

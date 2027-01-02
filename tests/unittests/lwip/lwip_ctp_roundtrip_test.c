@@ -498,7 +498,10 @@ int main(void)
         CHECK(workerRequestDrain(getWorker(i)));
     workerPerformDrain(getWorker(0));
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleDrained, 5000));
+    ctp_tstate_t *state = tunnelGetState(ctp);
+    CHECK(state->handoff_budget->output_floor != 0);
     ctp->onStop(ctp);
+    CHECK(state->handoff_budget == NULL);
     ptc->onStop(ptc);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestTeardown(getWorker(i)));

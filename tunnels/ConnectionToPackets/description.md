@@ -268,6 +268,13 @@ recovery partition, leaving 15 MiB/3840 for ordinary handoffs. Packet input and
 handoff first try ordinary admission, then eligible recovery packets may fall
 back to their reserved capacity. SYN, FIN and application payload remain ordinary.
 
+When opening TCP, each CTP instance reserves room for one MTU-sized
+outgoing packet, including padding, within its ordinary handoff and
+shared memory limits. This lets a full TCP send queue emit a packet
+so the peer can acknowledge it. All flows share the reservation.
+The `external_bytes` field in `stack-stats` includes the unused portion until Stop.
+If the reservation cannot fit, CTP refuses the new TCP flow.
+
 The budget is not a process RSS limit. Application pending/ACK queues, receive
 staging after pbuf ownership ends, line/node state, engine/port control tables,
 unrelated buffers and native kernel resources have their own memory costs.
@@ -402,7 +409,7 @@ using budget storage that can outlive the tunnel. Egress copies into one padded
 buffer sized to the packet with the engine owner's chain padding and charges its
 complete allocation. The queued message transfers that same buffer; after the neighbor takes ownership, that
 receiver enforces its own retention budget. The first refusal in each direction logs
-a warning, and destruction logs accumulated return/output refusal counters.
+a warning, and Stop logs accumulated return/output refusal counters.
 
 ### Destination And Protocol Selection
 

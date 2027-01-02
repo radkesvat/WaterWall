@@ -46,6 +46,8 @@ typedef struct ctp_handoff_budget_s
     wmutex_t lock;
     size_t   max_bytes, max_entries;
     size_t   bytes, entries;
+    /* Ordinary output is charged at least one padded packet once TCP opens. */
+    size_t   output_floor, output_bytes;
     size_t   recovery_max_bytes, recovery_max_entries;
     size_t   recovery_bytes, recovery_entries;
     uint64_t ingress_refused, egress_refused;
@@ -53,12 +55,13 @@ typedef struct ctp_handoff_budget_s
 } ctp_handoff_budget_t;
 
 ctp_handoff_budget_t *ctpHandoffBudgetCreate(size_t max_bytes, size_t max_entries);
+bool                  ctpHandoffPrepareTcp(ctp_handoff_budget_t *budget, uint16_t mtu, uint16_t padding);
 bool                  ctpHandoffReserveIngress(ctp_handoff_budget_t *budget, size_t charge, bool recovery_eligible,
                                                bool *recovery_reserved);
 bool                  ctpHandoffReserveOutput(ctp_handoff_budget_t *budget, size_t charge, bool recovery_eligible,
                                               bool *recovery_reserved);
-void                  ctpHandoffRelease(ctp_handoff_budget_t *budget, size_t charge);
-void                  ctpHandoffReleaseRecovery(ctp_handoff_budget_t *budget, size_t charge);
+void                  ctpHandoffReleaseIngress(ctp_handoff_budget_t *budget, size_t charge, bool recovery);
+void                  ctpHandoffReleaseOutput(ctp_handoff_budget_t *budget, size_t charge, bool recovery);
 void                  ctpHandoffBudgetDetach(ctp_handoff_budget_t *budget);
 
 typedef enum ctp_line_kind_e
