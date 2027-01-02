@@ -17,7 +17,7 @@ WW_MUST_USE static inline sbuf_t *udpovertcpEncode(tunnel_t *t, line_t *line, in
 {
     assert(inputLength(input) <= kMaxAllowedUDPPacketLength && t->node->required_padding_left >= kUotHeaderSize);
     discard        t;
-    sbuf_t        *buf    = sbufEnsureHeadroom(lineGetBufferPool(line), inputTake(input), kUotHeaderSize);
+    sbuf_t        *buf    = tunnelStreamEnsureHeadroom(lineGetBufferPool(line), inputTake(input), kUotHeaderSize);
     const uint16_t length = (uint16_t) sbufGetLength(buf);
     sbufShiftLeft(buf, kUotHeaderSize);
     sbufWriteUnAlignedUI16(buf, htons(length));

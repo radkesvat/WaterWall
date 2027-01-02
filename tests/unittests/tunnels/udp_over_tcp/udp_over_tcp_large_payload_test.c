@@ -5,7 +5,7 @@
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testPayload
  * Checks: One length-prefixed callback per accepted datagram, exact content and length, oversized input
- * dropped intact, and UDP destination setup independent of source protocol metadata.
+ * dropped intact, bounded queued storage, and UDP destination setup independent of source protocol metadata.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.udpovertcpclient_large_payload_unit; waterwall.udpovertcpserver_large_payload_unit
@@ -51,6 +51,7 @@ static input_result_t encodedSink(tunnel_t *t, line_t *l, input_t *input)
     sbuf_t *buf = inputTake(input);
     discard t;
     ++payload_calls;
+    twfRequire(tunnelStreamBufferFits(buf), "UOT frame exceeded the stream handoff limits");
     const uint8_t *wire = sbufGetRawPtr(buf);
     twfRequire(sbufGetLength(buf) == expected_length + kUotHeaderSize, "UOT changed the total payload length");
     uint16_t network_length;
@@ -62,9 +63,11 @@ static input_result_t encodedSink(tunnel_t *t, line_t *l, input_t *input)
     return kInputReady;
 }
 
-static void testPayload(uint8_t source_protocol, uint32_t length)
+static void testPayload(uint8_t source_protocol, uint32_t length, bool held)
 {
-    twfSetCase("UOT frames one UDP datagram per callback and drops oversized input regardless of source metadata");
+    twfSetCase(
+        held ? "UOT compacts oversized storage before queueing a single frame"
+             : "UOT frames one UDP datagram per callback and drops oversized input regardless of source metadata");
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, LARGE_BUFFER_SIZE_RAM_HIGH, 32);
     twf_trace_t trace = {0};
@@ -85,13 +88,26 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
     twfRequire(lineGetDestinationAddressContext(line)->proto_udp && ! lineGetDestinationAddressContext(line)->proto_tcp,
                "UOT server did not initialize UDP destination");
     prev->fnPayloadD = encodedSink;
+    const bool upstream = false;
 #else
     twfRequire(lineGetDestinationAddressContext(line)->proto_tcp && ! lineGetDestinationAddressContext(line)->proto_udp,
                "UOT client did not initialize TCP destination");
     next->fnPayloadU = encodedSink;
+    const bool upstream = true;
 #endif
-    sbuf_t       *input = bufferpoolGetLargeBuffer(env.pool);
-    uint8_t      *raw   = sbufGetMutablePtr(input);
+    tunnel_t *receiver = upstream ? next : prev;
+    sbuf_t   *input;
+    if (held)
+    {
+        const size_t limit = kTunnelStreamHandoffCharge + tunnelQueuedEventSize();
+        twfRequire(lineTryRebindBudget(uot, line, upstream, NULL, limit), "could not limit UOT receiver storage");
+        tunnelHoldInput(receiver, line, upstream);
+        input = twfTrackAcquired(sbufCreateWithPadding(kTunnelStreamHandoffCharge, 32));
+        twfRequire(sbufGetQueueCharge(input) > kTunnelStreamHandoffCharge, "expected oversized UOT storage");
+    }
+    else
+        input = bufferpoolGetLargeBuffer(env.pool);
+    uint8_t *raw = sbufGetMutablePtr(input);
     for (uint32_t i = 0; i < length; ++i)
         raw[i] = payloadByte(i);
     sbufSetLength(input, length);
@@ -100,6 +116,15 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
     captured_log[0] = '\0';
     drop_reports    = 0;
     encodeDatagram(uot, line, input);
+    if (held)
+    {
+        twfRequire(lineIsAlive(line) && ! payload_calls && linePayloadParked(line, upstream) &&
+                       lineQueuedPayloadCount(line, upstream) == 1,
+                   "UOT failed to queue one frame at the held receiver");
+        tunnelReleaseInput(receiver, line, upstream);
+        twfRequire(lineIsAlive(line) && ! lineInputCost(line, upstream).charge,
+                   "UOT left a charged frame after replay");
+    }
     const bool accepted = length <= kMaxAllowedUDPPacketLength;
     twfRequire(payload_calls == (accepted ? 1U : 0U),
                "UOT emitted multiple callbacks or accepted an oversized datagram");
@@ -139,12 +164,14 @@ int main(void)
     const uint8_t source_protocols[] = {IP_PROTO_UDP, IP_PROTO_TCP, 0};
     for (unsigned i = 0; i < sizeof(source_protocols); ++i)
     {
-        testPayload(source_protocols[i], 0);
-        testPayload(source_protocols[i], 1);
-        testPayload(source_protocols[i], kMaxAllowedUDPPacketLength);
-        testPayload(source_protocols[i], kMaxAllowedUDPPacketLength + 1);
-        testPayload(source_protocols[i], LARGE_BUFFER_SIZE_RAM_HIGH);
+        testPayload(source_protocols[i], 0, false);
+        testPayload(source_protocols[i], 1, false);
+        testPayload(source_protocols[i], kMaxAllowedUDPPacketLength, false);
+        testPayload(source_protocols[i], kMaxAllowedUDPPacketLength + 1, false);
+        testPayload(source_protocols[i], LARGE_BUFFER_SIZE_RAM_HIGH, false);
     }
+    testPayload(IP_PROTO_UDP, 1, true);
+    testPayload(IP_PROTO_UDP, 0, true);
     networkloggerDestroy();
     return 0;
 }
