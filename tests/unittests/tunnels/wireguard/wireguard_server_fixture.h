@@ -397,11 +397,8 @@ static ww_startup_result_t wgServerFixtureStart(wg_server_fixture_t *f)
 {
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    prepareTunnels(&f->config);
-    const bool prepared = ! startupFailurePending();
-    if (prepared)
-        startTunnels(&f->config);
-    const bool started = ! startupFailurePending();
+    const bool prepared = runStartupPass(&f->config, kNodePrepare);
+    const bool started  = prepared && runStartupPass(&f->config, kNodeStart);
     // Both injected failures occur at the server. An interrupted pass must
     // visit exactly the storage-order prefix through that instance.
     for (unsigned i = 0; i < kWgFixtureTunnels; ++i)

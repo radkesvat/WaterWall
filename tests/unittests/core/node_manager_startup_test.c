@@ -57,6 +57,7 @@ static void probePrepare(tunnel_t *tunnel)
     require(created == 4 && started == 0, "preparation preceded complete topology or followed a producer");
     require(bufferpoolGetSpliceBufferPadding(pool) == 160, "preparation observed partial chain padding");
     const tunnel_chain_t *chain = tunnelGetChain(tunnel);
+    require(! chain->started && ! nodeApiAdmissionIsOpen(), "Prepare saw a started chain or an open API");
     if (prepared == 0)
         expected_data_limit = chain->input_data_limit;
     require(chain->input_padding == 160 && chain->input_data_limit == expected_data_limit &&
@@ -81,8 +82,9 @@ static void probePrepare(tunnel_t *tunnel)
 
 static void probeStart(tunnel_t *tunnel)
 {
-    discard tunnel;
     require(prepared == 4, "producer started before every configuration was prepared");
+    require(tunnelGetChain(tunnel)->started && nodeApiAdmissionIsOpen(),
+            "Start ran before its chain was marked started or the API was frozen");
     if (++started == 2 && stop_phase == 2)
         stop_requested = true;
 }
@@ -209,6 +211,7 @@ static void exerciseStartup(bool fail, unsigned stop, bool resolve_hint)
 #endif
     const ww_startup_result_t result = nodemanagerStartConfigs();
     require(wwStartupSucceeded(result) == ! fail, "startup status lost preparation failure");
+    require(prepared == (fail ? 3U : stop == 1 ? 2U : 4U), "preparation continued past a failure or shutdown");
     const unsigned expected_started = fail || stop == 1 ? 0U : stop == 2 ? 2U : 4U;
     require(started == expected_started, "startup failure or shutdown request started a later configuration");
     if (stop != 0)

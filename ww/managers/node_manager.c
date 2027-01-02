@@ -211,84 +211,41 @@ static wloop_t *beginLifecycleCallback(void)
     return worker != NULL ? worker->loop : NULL;
 }
 
-typedef void (*TunnelLifecycleFn)(tunnel_t *t);
-
-static void runTunnelOnPrepare(tunnel_t *t)
+typedef enum
 {
-    ww_startup_context_t callback_scope = {0};
-    wwStartupContextBegin(&callback_scope);
-    wloop_t *loop = beginLifecycleCallback();
-    t->onPrepare(t);
-    wloopLeaveOperation(loop);
-    discard wwStartupContextEnd(&callback_scope);
-}
+    kNodePrepare,
+    kNodeStart
+} node_startup_pass_t;
 
-/**
- * @brief Invoke one lifecycle callback for every tunnel in every finalized chain.
- *
- * @param cfg Node manager config.
- * @param callback Lifecycle callback to run.
- */
-static void runTunnelLifecycleOnChains(node_manager_config_t *cfg, TunnelLifecycleFn callback)
+/* Prepare every configuration before freezing the API and starting producers.
+ * Keep a failure local to its callback until the operation has settled. */
+static bool runStartupPass(node_manager_config_t *cfg, node_startup_pass_t pass)
 {
     c_foreach(chain, vec_chains_t, cfg->chains)
     {
-        tunnel_chain_t *tunnel_chain = *chain.ref;
-        assert(tunnel_chain != NULL);
+        tunnel_chain_t *tc = *chain.ref;
+        assert(tc != NULL && tc->finalized);
+        if (pass == kNodeStart)
+            tc->started = true;
 
-        for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
+        for (uint16_t i = 0; i < tc->tunnels.len; ++i)
         {
-            tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-            assert(tunnel != NULL);
-            callback(tunnel);
-            if (UNLIKELY(startupFailurePending()))
-            {
-                return;
-            }
-        }
-    }
-}
-
-/**
- * @brief Invoke preparation callback for every tunnel in every finalized chain.
- *
- * @param cfg Node manager config.
- */
-static void prepareTunnels(node_manager_config_t *cfg)
-{
-    runTunnelLifecycleOnChains(cfg, runTunnelOnPrepare);
-}
-
-/**
- * @brief Start all tunnels after preparation and chain finalization.
- *
- * @param cfg Node manager config.
- */
-static void startTunnels(node_manager_config_t *cfg)
-{
-    c_foreach(chain, vec_chains_t, cfg->chains)
-    {
-        tunnel_chain_t *tunnel_chain = *chain.ref;
-        assert(tunnel_chain != NULL);
-
-        tunnel_chain->started = true;
-
-        for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
-        {
-            tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-            assert(tunnel != NULL);
+            tunnel_t *t = tc->tunnels.tuns[i];
+            assert(t != NULL);
             ww_startup_context_t callback_scope = {0};
             wwStartupContextBegin(&callback_scope);
             wloop_t *loop = beginLifecycleCallback();
-            tunnel->onStart(tunnel);
+            if (pass == kNodePrepare)
+                t->onPrepare(t);
+            else
+                t->onStart(t);
             wloopLeaveOperation(loop);
             discard wwStartupContextEnd(&callback_scope);
             if (UNLIKELY(startupFailurePending()))
-            {
-                return;
-            }
+                return false;
         }
     }
+    return true;
 }
 
 static bool tunnelIsManagerPacketInitHead(const tunnel_chain_t *chain, uint16_t index)
@@ -300,8 +257,8 @@ static bool tunnelIsManagerPacketInitHead(const tunnel_chain_t *chain, uint16_t 
     const tunnel_t *tunnel = chain->tunnels.tuns[index];
     assert(tunnel != NULL && tunnel->node != NULL);
 
-    return tunnel->prev == NULL && tunnel->next != NULL && (tunnel->node->flags & kNodeFlagChainHead) != 0 &&
-           tunnelchainGetResolvedNextLayer(chain, index) == kLayerDomainL3;
+    // The solver requires head permission for a missing prev and caches Empty for a missing next.
+    return tunnel->prev == NULL && tunnelchainGetResolvedNextLayer(chain, index) == kLayerDomainL3;
 }
 
 /**
@@ -951,19 +908,13 @@ ww_startup_result_t nodemanagerStartConfigs(void)
     {
         if (startupWasStopped())
             return wwStartupContextEnd(&startup);
-        if (! initializePacketTunnels(*conf.ref))
-            return wwStartupContextEnd(&startup);
-        prepareTunnels(*conf.ref);
-        if (startupFailurePending())
+        if (! initializePacketTunnels(*conf.ref) || ! runStartupPass(*conf.ref, kNodePrepare))
             return wwStartupContextEnd(&startup);
     }
     nodeApiFreeze();
     c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
     {
-        if (startupWasStopped())
-            break;
-        startTunnels(*conf.ref);
-        if (startupFailurePending())
+        if (startupWasStopped() || ! runStartupPass(*conf.ref, kNodeStart))
             break;
     }
     return wwStartupContextEnd(&startup);

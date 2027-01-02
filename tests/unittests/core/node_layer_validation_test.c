@@ -979,6 +979,7 @@ static void testUnfixedLayerRelations(void)
                 tunnelchainGetResolvedNextLayer(chain, roots[0]->chain_index) == kLayerDomainAny &&
                 tunnelchainGetResolvedPrevLayer(chain, roots[3]->chain_index) == kLayerDomainAny,
             "a consistent unresolved group was fixed to an arbitrary layer");
+    require(! tunnelIsManagerPacketInitHead(chain, roots[0]->chain_index), "an unresolved layer started a packet path");
     tunnelchainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
         tunnelDestroy(roots[i]);
@@ -1620,6 +1621,7 @@ static void testForbiddenNeighbors(void)
     require(nodeLayerSolveChain(&chain, &status), "valid optional boundaries were rejected");
     source.next = sink.prev = NULL;
     require(nodeLayerSolveChain(&chain, &status), "standalone placement was rejected");
+    require(! tunnelIsManagerPacketInitHead(&chain, 0), "a standalone head started a packet path without an edge");
 }
 
 static void testRejectOppositeMissingSide(void)
@@ -2118,6 +2120,7 @@ static void testPacketLineInitAndPayloadExecution(void)
     require(chain->contains_packet_node, "Packet chain not classified as packet chain");
 
     require(tunnelIsManagerPacketInitHead(chain, 2), "topological head missed in reverse array order");
+    require(! tunnelIsManagerPacketInitHead(chain, 1), "middle hop chosen as packet Init head");
     require(! tunnelIsManagerPacketInitHead(chain, 0), "tail chosen as packet Init head");
     require(tunnelchainFinalize(chain) && chain->packet_lines != NULL, "packet chain did not allocate packet lines");
 
