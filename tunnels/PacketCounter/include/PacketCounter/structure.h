@@ -17,6 +17,7 @@ typedef struct packetcounter_tstate_s
     uint32_t                      source_range_count;
     uint64_t                      source_count;
     uint32_t                      expected_packets_per_ip;
+    uint16_t                      base_protocol_count;
     uint16_t                      protocol_count;
     uint8_t                       protocol_numbers[256];
     uint16_t                      protocol_slots[256];
@@ -26,6 +27,7 @@ typedef struct packetcounter_tstate_s
     char                         *output_file;
     uint32_t                      report_after_ms;
     wmutex_t                      state_mutex;
+    bool                          include_ping_variants;
     bool                          report_started;
 } packetcounter_tstate_t;
 

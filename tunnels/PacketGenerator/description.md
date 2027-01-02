@@ -22,7 +22,7 @@ PacketGenerator -> WireGuardClient -> UdpConnector
 
 ## Minimal practical example
 
-These are node fragments; define the referenced neighboring nodes in the surrounding configuration.
+For an in-process check, connect this node to the `count` node in the PacketCounter example.
 
 ### Example
 
@@ -31,18 +31,19 @@ These are node fragments; define the referenced neighboring nodes in the surroun
   "name": "packet-generator",
   "type": "PacketGenerator",
   "settings": {
-    "source-ipv4-range": [
-      "8.8.8.0/24",
-      "1.1.1.0/24"
-    ],
+    "source-ipv4-range": "198.51.100.10/32",
     "dest-ipv4": "203.0.113.20",
     "protocol-number": "ICMP",
-    "duration-ms": 5000,
-    "packets-per-ip": 100
+    "include-ping-variants": true,
+    "duration-ms": 1000,
+    "packets-per-ip": 1
   },
-  "next": "raw-ip"
+  "next": "count"
 }
 ```
+
+The counter should receive 11 packets, with 5 under protocol 1 and 3 each under 58 and 41.
+The variant breakdown should show one of each of the ten variants.
 
 ## Configuration
 
@@ -52,22 +53,38 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 - `packets-per-ip`: optional positive integer, default `1`
 - `dest-ipv4`: required destination IPv4 address
 - `protocol-number`: `TCP`, `UDP`, `ICMP`, or `ALL`
+- `include-ping-variants` is an optional boolean. It defaults to `false`. Set it to `true` to add ten Ping and Ping6 packets per source per repeat.
 - `duration-ms`: required positive duration in milliseconds
 - `dest-port`: required for `TCP`, `UDP`, or `ALL`
 - `src-port`: required for `TCP`, `UDP`, or `ALL`
+
+### Ping variants
+
+Each repeat keeps the selected base packet, or all 255 base packets for `ALL`. With
+`"include-ping-variants": true`, the generator also wraps the selected packet
+(`ICMP` for `ALL`) in the following formats. Every packet has an outer IPv4 header.
+
+| Format | IPv4 protocol | Extra packets per repeat |
+| --- | --- | --- |
+| PingClient | 1 | Echo Request (8/0), Echo Reply (0/0), Destination Unreachable (3/3) and an Echo Request with an incorrect ICMP checksum |
+| Ping6 direct | 58 | Echo Request, Echo Reply and an Echo Request with an incorrect Echo checksum |
+| Ping6 IPv6-in-IPv4 | 41 | The same three Ping6 variants with an inner IPv6 header from `2001:db8::1` to `2001:db8::2` |
+
+The extra packets share the configured `duration-ms` and count toward the packet store limit.
+Multiply `packets-per-ip` by 11 for a single protocol or 265 for `ALL` to get the total per source.
 
 ## Usage and troubleshooting
 
 ### Note
 
-When `protocol-number` is `ALL`, the total packets per source IP become `packets-per-ip * 255`.
+With `include-ping-variants` off, each source generates `packets-per-ip` packets for a single
+protocol or `packets-per-ip * 255` for `ALL`.
 PacketGenerator materializes its packet store before sending, so large ranges and high repeat counts must fit under the
 `8 GiB` safety cap.
 
-For a matching PacketCounter, set `protocol-number` to the expected protocol selection and
-`expected-packets-per-ip` to sender `packets-per-ip`, including in `ALL` mode. PacketCounter
-calculates its per-IP total and reports each protocol separately. Its protocol selection also
-accepts arrays such as `[6, 17]` or `["TCP", "UDP"]`.
+Give PacketCounter the same `source-ipv4-range`, `protocol-number` and `include-ping-variants`.
+Set its `expected-packets-per-ip` to the sender's `packets-per-ip`, even for `ALL`.
+PacketCounter adds the variants automatically and reports each one by name.
 
 ## Implementation details
 
@@ -78,7 +95,7 @@ accepts arrays such as `[6, 17]` or `["TCP", "UDP"]`.
 - writes endpoints into the generated packet bytes. The worker packet
   line is shared across flows
 - `packets-per-ip` repeats each source IP `N` times, default `1`
-- `ALL` mode still emits `255` protocol variants per repeat
+- `ALL` covers base protocols 0 through 254 in every repeat
 - source ranges are processed in order and are not interleaved
 - prebuilt packet storage is capped at `8 GiB` and also must fit in the platform `size_t` address space
 - does not close or finish worker packet lines after sending

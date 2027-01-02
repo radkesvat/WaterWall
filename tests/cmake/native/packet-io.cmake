@@ -74,6 +74,16 @@ if(TARGET JunkDatagramSender)
   )
 endif()
 
+if(TARGET PacketGenerator AND TARGET PingCommon)
+  waterwall_add_native_executable(packetgenerator_packets_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetgenerator_packets_test.c)
+  target_link_libraries(packetgenerator_packets_test PRIVATE PacketGenerator PingCommon ww)
+  add_waterwall_unit_test(
+    waterwall.packetgenerator_packets_unit
+    packetgenerator_packets_test
+    "unit;tunnels;packetgenerator;packet-analysis;configuration;ping;ping6"
+  )
+endif()
+
 if(TARGET PacketCounter)
   waterwall_add_native_executable(packetcounter_protocol_settings_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetcounter_protocol_settings_test.c)
   target_link_libraries(packetcounter_protocol_settings_test PRIVATE PacketCounter ww)

@@ -320,7 +320,13 @@ tunnel_t *packetcounterTunnelCreate(node_t *node)
         packetcounterTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
-    state->expected_packets_per_ip = 1;
+    if (! jsonObjectFieldStringsAreExact(settings, "include-ping-variants") ||
+        jsonGetObjectBoolean(settings, "include-ping-variants", &state->include_ping_variants) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: PacketCounter->settings->include-ping-variants : expected a boolean");
+        packetcounterTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
 
     if (! packetcounterLoadSourceRanges(state, settings) || ! packetcounterLoadProtocols(state, settings) ||
         ! packetcounterLoadExpectedPacketsPerIp(state, settings) || ! packetcounterLoadOutputFile(state, settings) ||

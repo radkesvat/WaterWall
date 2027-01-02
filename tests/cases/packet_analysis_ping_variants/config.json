@@ -1,0 +1,32 @@
+{
+  "name": "packet-analysis-ping-variants",
+  "nodes": [
+    {
+      "name": "sender",
+      "type": "PacketGenerator",
+      "settings": {
+        "source-ipv4-range": "198.51.100.0/31",
+        "dest-ipv4": "203.0.113.10",
+        "protocol-number": "UDP",
+        "include-ping-variants": true,
+        "src-port": 26000,
+        "dest-port": 26001,
+        "duration-ms": 100,
+        "packets-per-ip": 2
+      },
+      "next": "receiver"
+    },
+    {
+      "name": "receiver",
+      "type": "PacketCounter",
+      "settings": {
+        "source-ipv4-range": "198.51.100.0/31",
+        "protocol-number": "UDP",
+        "include-ping-variants": true,
+        "expected-packets-per-ip": 2,
+        "report-after-ms": 900,
+        "output-file": "packet-counter-report.txt"
+      }
+    }
+  ]
+}

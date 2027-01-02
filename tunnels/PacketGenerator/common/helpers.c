@@ -1,5 +1,6 @@
 #include "structure.h"
 
+#include "PingCommon/ping_variants.h"
 #include "loggers/network_logger.h"
 
 static uint32_t packetgeneratorMix32(uint32_t value)
@@ -230,6 +231,49 @@ static void packetgeneratorBuildPacketForProtocol(const packetgenerator_tstate_t
     }
 }
 
+_Static_assert(ARRAY_SIZE(kPingVariants) == kPacketGeneratorPingVariantCount, "Ping packet layout mismatch");
+
+static bool packetgeneratorEncodePing6(sbuf_t *buf, bool nested, bool reply, uint16_t sequence)
+{
+    const ping6_wire_config_t config = pingvariantPing6Config(nested, false);
+    if (! reply)
+        return ping6wireBuildEchoRequest(buf, &config, sequence);
+
+    // The reply encoder reverses both address pairs. Give it a request from the peer
+    // so the emitted packet still uses the generator's configured source and destination.
+    struct ip_hdr *ip              = (struct ip_hdr *) sbufGetMutablePtr(buf);
+    const uint32_t source          = ip->src.addr;
+    ip->src.addr                   = ip->dest.addr;
+    ip->dest.addr                  = source;
+    const ping6_wire_config_t peer = pingvariantPing6Config(nested, true);
+    ping6_wire_envelope_t     request;
+    return ping6wireBuildEchoRequest(buf, &peer, sequence) &&
+           ping6wireParseInbound(sbufGetRawPtr(buf), sbufGetLength(buf), &config, &request) ==
+               kPingWireInboundEchoRequest &&
+           ping6wireBuildEchoReply(buf, &config, &request, sequence);
+}
+
+static bool packetgeneratorEncodePing(sbuf_t *buf, const ping_variant_t *variant, uint16_t sequence)
+{
+    const bool nested = variant->protocol == kPing6WireIpv6InIpv4Protocol;
+    if (variant->protocol == IP_PROTO_ICMP)
+    {
+        const ping_ipv4_config_t config = {.type = variant->type, .code = variant->code, .role = kPingIpv4Client};
+        if (pingipv4Encode(buf, &config, NULL) != NULL)
+            return false;
+    }
+    else if (! packetgeneratorEncodePing6(buf, nested, variant->type == kPing6WireEchoReply, sequence))
+    {
+        return false;
+    }
+    if (variant->bad_checksum)
+    {
+        const size_t echo_offset = kPacketGeneratorIpv4HeaderLength + (nested ? kPing6WireIpv6HeaderLength : 0);
+        sbufGetMutablePtr(buf)[echo_offset + 2] ^= 1U;
+    }
+    return true;
+}
+
 static uint32_t packetgeneratorGlobalDeadlineMs(const packetgenerator_tstate_t *state, uint64_t packet_index)
 {
     if (state->total_packets <= 1U)
@@ -243,37 +287,11 @@ static uint32_t packetgeneratorGlobalDeadlineMs(const packetgenerator_tstate_t *
 static void packetgeneratorResolvePacketView(const packetgenerator_tstate_t *state, uint64_t packet_index,
                                              const uint8_t **packet_ptr_out, uint16_t *packet_len_out)
 {
-    uint64_t source_index;
-    size_t   offset;
-    uint16_t packet_len;
-
-    if (state->protocol_mode == kPacketGeneratorProtocolAll)
-    {
-        const uint64_t packets_per_source =
-            (uint64_t) state->packets_per_ip * (uint64_t) kPacketGeneratorProtocolsPerSource;
-        const uint64_t source_repeat_index = packet_index % packets_per_source;
-        const uint32_t repeat_index        = (uint32_t) (source_repeat_index / kPacketGeneratorProtocolsPerSource);
-        const uint32_t protocol_index      = (uint32_t) (source_repeat_index % kPacketGeneratorProtocolsPerSource);
-
-        source_index = packet_index / packets_per_source;
-        packet_len   = state->protocol_lengths[protocol_index];
-        offset       = ((size_t) source_index * state->bytes_per_source) +
-                 ((size_t) repeat_index * state->bytes_per_source_repeat) + state->protocol_offsets[protocol_index];
-    }
-    else
-    {
-        const uint64_t packets_per_source  = (uint64_t) state->packets_per_ip;
-        const uint64_t source_repeat_index = packet_index % packets_per_source;
-        const uint32_t repeat_index        = (uint32_t) source_repeat_index;
-
-        source_index = packet_index / packets_per_source;
-        packet_len   = state->fixed_packet_length;
-        offset       = ((size_t) source_index * state->bytes_per_source) +
-                 ((size_t) repeat_index * state->bytes_per_source_repeat);
-    }
-
-    *packet_ptr_out = state->packet_bytes + offset;
-    *packet_len_out = packet_len;
+    const size_t   repeat = (size_t) (packet_index / state->packets_per_repeat);
+    const uint32_t index  = (uint32_t) (packet_index % state->packets_per_repeat);
+    const uint32_t offset = state->packet_offsets[index];
+    *packet_ptr_out       = state->packet_bytes + repeat * state->bytes_per_source_repeat + offset;
+    *packet_len_out       = (uint16_t) (state->packet_offsets[index + 1U] - offset);
 }
 
 static void packetgeneratorMarkWorkerComplete(packetgenerator_worker_state_t *slot)
@@ -422,9 +440,8 @@ void packetgeneratorWakeWorker(packetgenerator_worker_state_t *slot)
 
 void packetgeneratorPrepareRuntime(tunnel_t *t)
 {
-    packetgenerator_tstate_t *state            = tunnelGetState(t);
-    tunnel_chain_t        *chain            = tunnelGetChain(t);
-    size_t                 bytes_per_source = 0;
+    packetgenerator_tstate_t *state = tunnelGetState(t);
+    tunnel_chain_t           *chain = tunnelGetChain(t);
 
     if (t->next == NULL)
     {
@@ -447,27 +464,27 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
         return;
     }
 
-    if (state->protocol_mode == kPacketGeneratorProtocolAll)
-    {
-        uint32_t running_offset = 0;
+    // A repeat is the selected base set followed by optional carriers. In ALL mode
+    // wrap the existing ICMP packet once, independent of the number of base protocols.
+    const bool     all             = state->protocol_mode == kPacketGeneratorProtocolAll;
+    const uint32_t protocol_count  = all ? kPacketGeneratorProtocolsPerSource : 1U;
+    const uint8_t  native_protocol = all ? IP_PROTO_ICMP : packetgeneratorGetSingleProtocolNumber(state);
+    const uint16_t native_length   = packetgeneratorStoredLengthForProtocol(native_protocol);
+    const uint32_t variant_count   = state->include_ping_variants ? kPacketGeneratorPingVariantCount : 0U;
 
-        for (uint32_t protocol = 0; protocol < kPacketGeneratorProtocolsPerSource; ++protocol)
-        {
-            const uint16_t packet_len         = packetgeneratorStoredLengthForProtocol((uint8_t) protocol);
-            state->protocol_lengths[protocol] = packet_len;
-            state->protocol_offsets[protocol] = running_offset;
-            running_offset += packet_len;
-        }
-
-        state->protocol_offsets[kPacketGeneratorProtocolsPerSource] = running_offset;
-        state->bytes_per_source_repeat                           = running_offset;
-    }
-    else
+    for (uint32_t i = 0; i < protocol_count; ++i)
     {
-        state->fixed_packet_length =
-            packetgeneratorStoredLengthForProtocol(packetgeneratorGetSingleProtocolNumber(state));
-        state->bytes_per_source_repeat = state->fixed_packet_length;
+        const uint8_t protocol       = all ? (uint8_t) i : native_protocol;
+        state->packet_offsets[i + 1] = state->packet_offsets[i] + packetgeneratorStoredLengthForProtocol(protocol);
     }
+    for (uint32_t i = 0; i < variant_count; ++i)
+    {
+        const uint32_t index = protocol_count + i;
+        state->packet_offsets[index + 1] =
+            state->packet_offsets[index] + native_length + pingvariantOverhead(kPingVariants[i].protocol);
+    }
+    state->packets_per_repeat      = protocol_count + variant_count;
+    state->bytes_per_source_repeat = state->packet_offsets[state->packets_per_repeat];
 
     if (state->bytes_per_source_repeat == 0)
     {
@@ -487,8 +504,7 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
         return;
     }
 
-    bytes_per_source        = state->bytes_per_source_repeat * (size_t) state->packets_per_ip;
-    state->bytes_per_source = bytes_per_source;
+    const size_t bytes_per_source = state->bytes_per_source_repeat * (size_t) state->packets_per_ip;
 
     if (state->source_count > 0 && bytes_per_source > (SIZE_MAX / (size_t) state->source_count))
     {
@@ -503,38 +519,18 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
 
     state->total_packet_bytes = (size_t) state->source_count * bytes_per_source;
 
+    const uint64_t packets_per_source = (uint64_t) state->packets_per_ip * state->packets_per_repeat;
+    if (state->source_count > (UINT64_MAX / packets_per_source))
     {
-        uint64_t packets_per_source = (uint64_t) state->packets_per_ip;
-
-        if (state->protocol_mode == kPacketGeneratorProtocolAll)
-        {
-            if (packets_per_source > (UINT64_MAX / kPacketGeneratorProtocolsPerSource))
-            {
-                LOGF("PacketGenerator: total packet count would overflow "
-                     "(packets_per_source=%" PRIu64 ", protocols_per_source=%u, count_limit=%" PRIu64 ")",
-                     packets_per_source,
-                     (unsigned) kPacketGeneratorProtocolsPerSource,
-                     UINT64_MAX);
-                startupFailureRecord(1);
-                return;
-            }
-
-            packets_per_source *= kPacketGeneratorProtocolsPerSource;
-        }
-
-        if (state->source_count > (UINT64_MAX / packets_per_source))
-        {
-            LOGF("PacketGenerator: total packet count would overflow "
-                 "(source_count=%" PRIu64 ", packets_per_source=%" PRIu64 ", count_limit=%" PRIu64 ")",
-                 (uint64_t) state->source_count,
-                 packets_per_source,
-                 UINT64_MAX);
-            startupFailureRecord(1);
-            return;
-        }
-
-        state->total_packets = state->source_count * packets_per_source;
+        LOGF("PacketGenerator: total packet count would overflow "
+             "(source_count=%" PRIu64 ", packets_per_source=%" PRIu64 ", count_limit=%" PRIu64 ")",
+             (uint64_t) state->source_count,
+             packets_per_source,
+             UINT64_MAX);
+        startupFailureRecord(1);
+        return;
     }
+    state->total_packets = state->source_count * packets_per_source;
 
     if (state->total_packet_bytes == 0 || state->total_packets == 0)
     {
@@ -555,11 +551,14 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
     }
 
     state->packet_bytes = memoryAllocate(state->total_packet_bytes);
+    // Only the private preparation buffer needs prepend space. Worker payloads are complete packets.
+    sbuf_t *scratch =
+        state->include_ping_variants ? sbufCreateWithPadding(native_length, kPing6WireIpv6InIpv4Overhead) : NULL;
     for (uint64_t source_index = 0; source_index < state->source_count; ++source_index)
     {
         uint32_t src_addr_host    = 0;
         uint32_t src_addr_network = 0;
-        uint8_t *source_base      = state->packet_bytes + ((size_t) source_index * state->bytes_per_source);
+        uint8_t *source_base      = state->packet_bytes + ((size_t) source_index * bytes_per_source);
 
         packetgeneratorResolveSourceAddress(state, source_index, &src_addr_host, &src_addr_network);
 
@@ -567,24 +566,36 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
         {
             uint8_t *repeat_base = source_base + ((size_t) repeat * state->bytes_per_source_repeat);
 
-            if (state->protocol_mode == kPacketGeneratorProtocolAll)
+            for (uint32_t i = 0; i < protocol_count; ++i)
             {
-                for (uint32_t protocol = 0; protocol < kPacketGeneratorProtocolsPerSource; ++protocol)
-                {
-                    packetgeneratorBuildPacketForProtocol(state,
-                                                          repeat_base + state->protocol_offsets[protocol],
-                                                          src_addr_host,
-                                                          src_addr_network,
-                                                          (uint8_t) protocol);
-                }
+                packetgeneratorBuildPacketForProtocol(state,
+                                                      repeat_base + state->packet_offsets[i],
+                                                      src_addr_host,
+                                                      src_addr_network,
+                                                      all ? (uint8_t) i : native_protocol);
             }
-            else
+            // Ping6 duplicate detection excludes addresses. Continue the sequence across sources.
+            const uint16_t sequence = (uint16_t) (source_index * state->packets_per_ip + repeat + 1U);
+            const uint8_t *native   = repeat_base + state->packet_offsets[all ? IP_PROTO_ICMP : 0];
+            for (uint32_t i = 0; i < variant_count; ++i)
             {
-                packetgeneratorBuildPacketForProtocol(
-                    state, repeat_base, src_addr_host, src_addr_network, packetgeneratorGetSingleProtocolNumber(state));
+                const uint32_t index = protocol_count + i;
+                sbufReset(scratch);
+                sbufAppendBytesInPlace(scratch, native, native_length);
+                if (! packetgeneratorEncodePing(scratch, &kPingVariants[i], sequence) ||
+                    sbufGetLength(scratch) != state->packet_offsets[index + 1] - state->packet_offsets[index])
+                {
+                    LOGF("PacketGenerator: failed to build Ping variant %u", (unsigned) i);
+                    sbufDestroy(scratch);
+                    startupFailureRecord(1);
+                    return;
+                }
+                memoryCopy(repeat_base + state->packet_offsets[index], sbufGetRawPtr(scratch), sbufGetLength(scratch));
             }
         }
     }
+    if (scratch != NULL)
+        sbufDestroy(scratch);
 
     state->workers_count = chain->workers_count;
     state->workers        = memoryAllocateZero(sizeof(*state->workers) * state->workers_count);

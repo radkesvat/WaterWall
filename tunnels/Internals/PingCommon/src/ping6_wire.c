@@ -368,6 +368,21 @@ ping_wire_inbound_kind_t ping6wireParseInbound(const uint8_t *packet, uint32_t l
     return ping6wireInspect(packet, length, config, out, true);
 }
 
+bool ping6wireObserveEcho(const uint8_t *packet, uint32_t length, const ping6_wire_config_t *config,
+                          bool *checksum_valid)
+{
+    ping6_wire_envelope_t          view;
+    const ping_wire_inbound_kind_t kind = ping6wireInspect(packet, length, config, &view, false);
+    if (kind != kPingWireInboundEchoRequest && kind != kPingWireInboundEchoReply)
+        return false;
+
+    const uint8_t *ipv6        = config->mode == kPing6WireIpv6InIpv4 ? packet + view.ip_header_length : NULL;
+    const uint16_t echo_length = view.total_length - view.echo_offset;
+    *checksum_valid =
+        calcGenericChecksum(packet + view.echo_offset, echo_length, ping6wirePseudoSeed(ipv6, echo_length)) == 0;
+    return true;
+}
+
 bool ping6wireRecalculateCarrierChecksums(sbuf_t *buf, const ping6_wire_config_t *config)
 {
     if (buf == NULL || config == NULL)

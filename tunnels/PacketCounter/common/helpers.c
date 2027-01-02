@@ -1,6 +1,9 @@
 #include "structure.h"
 
+#include "PingCommon/ping_variants.h"
 #include "loggers/network_logger.h"
+#include "lwip/prot/tcp.h"
+#include "lwip/prot/udp.h"
 
 enum
 {
@@ -94,24 +97,84 @@ static void packetcounterBuildHistogramBar(char *bar, size_t bar_size, uint64_t 
     bar[width] = '\0';
 }
 
-static void packetcounterSourceTotals(const packetcounter_tstate_t *state, uint64_t source_index,
-                                      uint64_t *received_out, uint64_t *lost_out)
+// The store has one independent counter per base protocol and per enabled
+// variant. Group them by outer protocol only after computing each shortfall.
+static uint16_t packetcounterSlotsPerSource(const packetcounter_tstate_t *state)
 {
-    uint64_t received = 0;
-    uint64_t lost     = 0;
+    return state->base_protocol_count + (state->include_ping_variants ? ARRAY_SIZE(kPingVariants) : 0U);
+}
 
-    for (uint16_t slot = 0; slot < state->protocol_count; ++slot)
+typedef struct packetcounter_totals_s
+{
+    uint64_t expected;
+    uint64_t received;
+    uint64_t lost;
+} packetcounter_totals_t;
+
+static packetcounter_totals_t packetcounterSourceTotals(const packetcounter_tstate_t *state, uint64_t source_index,
+                                                        packetcounter_totals_t *by_protocol)
+{
+    const uint16_t         slots    = packetcounterSlotsPerSource(state);
+    const uint64_t         expected = state->expected_packets_per_ip;
+    const uint64_t        *counts   = state->received_counts + source_index * slots;
+    packetcounter_totals_t total    = {.expected = expected * slots};
+    if (by_protocol)
+        memoryZero(by_protocol, state->protocol_count * sizeof(*by_protocol));
+
+    for (uint16_t slot = 0; slot < slots; ++slot)
     {
-        const uint64_t count = state->received_counts[source_index * state->protocol_count + slot];
-        received += count;
-        if (count < state->expected_packets_per_ip)
+        const uint64_t received = counts[slot];
+        const uint64_t lost     = received < expected ? expected - received : 0;
+        total.received += received;
+        total.lost += lost;
+        if (by_protocol)
         {
-            lost += (uint64_t) state->expected_packets_per_ip - count;
+            uint16_t index = slot;
+            if (slot >= state->base_protocol_count)
+            {
+                const uint8_t protocol = kPingVariants[slot - state->base_protocol_count].protocol;
+                index                  = state->protocol_slots[protocol] - 1U;
+            }
+            by_protocol[index].expected += expected;
+            by_protocol[index].received += received;
+            by_protocol[index].lost += lost;
         }
     }
+    return total;
+}
 
-    *received_out = received;
-    *lost_out     = lost;
+static bool packetcounterWritePingVariants(FILE *file, const packetcounter_tstate_t *state)
+{
+    if (! packetcounterWriteFormat(file, "\nsource-ip | protocol-number | ping-variant | expected | received | lost\n"))
+        return false;
+
+    const uint64_t expected = state->expected_packets_per_ip;
+    const uint16_t slots    = packetcounterSlotsPerSource(state);
+    uint64_t       source   = 0;
+    for (uint32_t ri = 0; ri < state->source_range_count; ++ri)
+    {
+        const packetcounter_source_range_t *range = &state->source_ranges[ri];
+        for (uint64_t i = 0; i < range->count; ++i, ++source)
+        {
+            char ipbuf[32];
+            packetcounterFormatIpv4(ipbuf, sizeof(ipbuf), range->base_host + (uint32_t) i);
+            const uint64_t *variants = state->received_counts + source * slots + state->base_protocol_count;
+            for (size_t j = 0; j < ARRAY_SIZE(kPingVariants); ++j)
+            {
+                const uint64_t received = variants[j];
+                if (! packetcounterWriteFormat(file,
+                                               "%s | %u | %s | %" PRIu64 " | %" PRIu64 " | %" PRIu64 "\n",
+                                               ipbuf,
+                                               (unsigned) kPingVariants[j].protocol,
+                                               kPingVariants[j].name,
+                                               expected,
+                                               received,
+                                               received < expected ? expected - received : 0))
+                    return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool packetcounterWriteReport(const packetcounter_tstate_t *state)
@@ -133,11 +196,9 @@ static bool packetcounterWriteReport(const packetcounter_tstate_t *state)
 
     for (uint64_t source_index = 0; source_index < state->source_count; ++source_index)
     {
-        uint64_t received;
-        uint64_t lost;
-        packetcounterSourceTotals(state, source_index, &received, &lost);
-        total_received += received;
-        total_lost += lost;
+        const packetcounter_totals_t total = packetcounterSourceTotals(state, source_index, NULL);
+        total_received += total.received;
+        total_lost += total.lost;
     }
 
     bool ok = true;
@@ -163,47 +224,44 @@ static bool packetcounterWriteReport(const packetcounter_tstate_t *state)
 
         for (uint64_t i = 0; ok && i < range->count; ++i)
         {
-            const uint64_t source_index = index++;
-            uint64_t       received;
-            uint64_t       lost;
-            packetcounterSourceTotals(state, source_index, &received, &lost);
-            const uint64_t expected     = (uint64_t) state->expected_packets_per_ip * state->protocol_count;
-            const double   loss_percent = (expected > 0) ? ((double) lost * 100.0 / (double) expected) : 0.0;
+            packetcounter_totals_t       by_protocol[256];
+            const packetcounter_totals_t total        = packetcounterSourceTotals(state, index++, by_protocol);
+            const double                 loss_percent = (double) total.lost * 100.0 / (double) total.expected;
             char           ipbuf[32];
             char           bar[kPacketCounterHistogramWidth + 1U];
 
             packetcounterFormatIpv4(ipbuf, sizeof(ipbuf), range->base_host + (uint32_t) i);
-            packetcounterBuildHistogramBar(bar, sizeof(bar), expected, received);
+            packetcounterBuildHistogramBar(bar, sizeof(bar), total.expected, total.received);
 
             ok = packetcounterWriteFormat(file,
                                           "%s | total | %llu | %llu | %llu | %.2f%% | [%s]\n",
                                           ipbuf,
-                                          (unsigned long long) expected,
-                                          (unsigned long long) received,
-                                          (unsigned long long) lost,
+                                          (unsigned long long) total.expected,
+                                          (unsigned long long) total.received,
+                                          (unsigned long long) total.lost,
                                           loss_percent,
                                           bar);
 
             for (uint16_t slot = 0; ok && slot < state->protocol_count; ++slot)
             {
-                const uint64_t protocol_received = state->received_counts[source_index * state->protocol_count + slot];
-                const uint64_t protocol_expected = state->expected_packets_per_ip;
-                const uint64_t protocol_lost =
-                    (protocol_received < protocol_expected) ? (protocol_expected - protocol_received) : 0ULL;
-                const double protocol_loss_percent = (double) protocol_lost * 100.0 / (double) protocol_expected;
-                packetcounterBuildHistogramBar(bar, sizeof(bar), protocol_expected, protocol_received);
+                const packetcounter_totals_t row                   = by_protocol[slot];
+                const double                 protocol_loss_percent = (double) row.lost * 100.0 / (double) row.expected;
+                packetcounterBuildHistogramBar(bar, sizeof(bar), row.expected, row.received);
                 ok = packetcounterWriteFormat(file,
                                               "%s | %u | %llu | %llu | %llu | %.2f%% | [%s]\n",
                                               ipbuf,
                                               (unsigned int) state->protocol_numbers[slot],
-                                              (unsigned long long) protocol_expected,
-                                              (unsigned long long) protocol_received,
-                                              (unsigned long long) protocol_lost,
+                                              (unsigned long long) row.expected,
+                                              (unsigned long long) row.received,
+                                              (unsigned long long) row.lost,
                                               protocol_loss_percent,
                                               bar);
             }
         }
     }
+
+    if (state->include_ping_variants)
+        ok = ok && packetcounterWritePingVariants(file, state);
 
     ok = ok && packetcounterWriteFormat(file, "\nsummary\n");
     ok = ok && packetcounterWriteFormat(file, "received-total-packets: %llu\n", (unsigned long long) total_received);
@@ -239,7 +297,23 @@ void packetcounterPrepareRuntime(tunnel_t *t)
         return;
     }
 
-    const uint64_t expected_per_source = (uint64_t) state->expected_packets_per_ip * state->protocol_count;
+    state->base_protocol_count = state->protocol_count;
+    if (state->include_ping_variants)
+    {
+        // Append previously unselected protocols for reporting. Only a matching
+        // variant may be credited on one of these implicit protocols.
+        for (size_t i = 0; i < ARRAY_SIZE(kPingVariants); ++i)
+        {
+            const uint8_t protocol = kPingVariants[i].protocol;
+            if (state->protocol_slots[protocol] == 0)
+            {
+                state->protocol_numbers[state->protocol_count] = protocol;
+                state->protocol_slots[protocol]                = ++state->protocol_count;
+            }
+        }
+    }
+    const uint16_t slots               = packetcounterSlotsPerSource(state);
+    const uint64_t expected_per_source = (uint64_t) state->expected_packets_per_ip * slots;
     if (state->source_count > (UINT64_MAX / expected_per_source))
     {
         LOGF("PacketCounter: total expected packet count would overflow");
@@ -247,16 +321,64 @@ void packetcounterPrepareRuntime(tunnel_t *t)
         return;
     }
 
-    if (state->source_count > (SIZE_MAX / sizeof(uint64_t) / state->protocol_count))
+    if (state->source_count > (SIZE_MAX / sizeof(uint64_t) / slots))
     {
         LOGF("PacketCounter: expected source count exceeds addressable memory");
         startupFailureRecord(1);
         return;
     }
 
-    state->received_counts =
-        memoryAllocateZero((size_t) state->source_count * state->protocol_count * sizeof(uint64_t));
+    state->received_counts        = memoryAllocateZero((size_t) state->source_count * slots * sizeof(uint64_t));
     state->total_expected_packets = state->source_count * expected_per_source;
+}
+
+// Return the one-based variant number, or zero to apply the base protocol rules.
+static uint16_t packetcounterPingVariant(const uint8_t *bytes, const ipv4_packet_view_t *packet)
+{
+    const uint8_t protocol = packet->protocol;
+    if (packet->fragmented ||
+        (protocol != IP_PROTO_ICMP && protocol != kPing6WireProtocol && protocol != kPing6WireIpv6InIpv4Protocol))
+        return 0;
+
+    // The generator wraps one header-only TCP, UDP or ICMP packet. Check this
+    // even for Ping6 replies, whose normal decoder permits arbitrary Echo data.
+    const uint16_t overhead = pingvariantOverhead(protocol);
+    if (packet->transport_length < overhead)
+        return 0;
+    const bool     ping4       = protocol == IP_PROTO_ICMP;
+    const bool     nested      = protocol == kPing6WireIpv6InIpv4Protocol;
+    const uint8_t *echo        = bytes + packet->transport_offset + (nested ? kPing6WireIpv6HeaderLength : 0);
+    const uint8_t *trailer     = bytes + packet->ip_total_length - (ping4 ? kPingIpv4TrailerLength : 1);
+    const uint16_t body_length = packet->transport_length - overhead;
+    const uint8_t  native      = trailer[0];
+    if (! ((native == IP_PROTO_ICMP && body_length == sizeof(struct icmp_echo_hdr)) ||
+           (native == IP_PROTO_UDP && body_length == sizeof(struct udp_hdr)) ||
+           (native == IP_PROTO_TCP && body_length == sizeof(struct tcp_hdr))) ||
+        ! pingwireNativeShape(trailer - body_length, body_length, native))
+        return 0;
+
+    bool checksum_valid;
+    if (ping4)
+    {
+        if (trailer[1] != kPingIpv4Client)
+            return 0;
+        checksum_valid = calcGenericChecksum(echo, packet->transport_length, 0) == 0;
+    }
+    else
+    {
+        const ping6_wire_config_t receiver = pingvariantPing6Config(nested, true);
+        if (! ping6wireObserveEcho(bytes, packet->ip_total_length, &receiver, &checksum_valid))
+            return 0;
+    }
+
+    for (uint16_t i = 0; i < ARRAY_SIZE(kPingVariants); ++i)
+    {
+        const ping_variant_t *variant = &kPingVariants[i];
+        if (variant->protocol == protocol && variant->type == echo[0] && variant->code == echo[1] &&
+            variant->bad_checksum == ! checksum_valid)
+            return i + 1U;
+    }
+    return 0;
 }
 
 void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -264,13 +386,21 @@ void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     packetcounter_tstate_t  *state         = tunnelGetState(t);
     bool                     match         = false;
     uint64_t                 source_index  = 0;
-    uint16_t                 protocol_slot = 0;
+    uint16_t                 slot          = 0;
 
     ipv4_packet_view_t packet;
     if (ipv4packetviewParseExact(sbufGetRawPtr(buf), sbufGetLength(buf), &packet))
     {
-        protocol_slot = state->protocol_slots[packet.protocol];
-        match = protocol_slot != 0 && packetcounterResolveSourceIndex(state, packet.source_address, &source_index);
+        slot  = state->protocol_slots[packet.protocol];
+        match = slot != 0 && packetcounterResolveSourceIndex(state, packet.source_address, &source_index);
+        if (match && state->include_ping_variants)
+        {
+            const uint16_t variant = packetcounterPingVariant(sbufGetRawPtr(buf), &packet);
+            if (variant != 0)
+                slot = state->base_protocol_count + variant;
+            else
+                match = slot <= state->base_protocol_count;
+        }
     }
 
     mutexLock(&state->state_mutex);
@@ -278,7 +408,7 @@ void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         if (match)
         {
-            state->received_counts[source_index * state->protocol_count + (protocol_slot - 1U)] += 1ULL;
+            state->received_counts[source_index * packetcounterSlotsPerSource(state) + (slot - 1U)] += 1ULL;
         }
         else
         {

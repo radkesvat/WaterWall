@@ -65,6 +65,10 @@ WW_EXPORT ping_wire_inbound_kind_t ping6wireParseInbound(const uint8_t *packet, 
 WW_EXPORT bool                     ping6wireBuildEchoReply(sbuf_t *buf, const ping6_wire_config_t *config,
                                                            const ping6_wire_envelope_t *request, uint16_t ipv4_identification);
 WW_EXPORT bool                     ping6wireStripEchoRequest(sbuf_t *buf, const ping6_wire_envelope_t *request);
+/* Packet analysis only. Check the envelope and endpoints without repairing the
+ * packet or rejecting bad checksums. Report the Echo checksum independently. */
+bool ping6wireObserveEcho(const uint8_t *packet, uint32_t length, const ping6_wire_config_t *config,
+                          bool *checksum_valid);
 /* Admit the incoming envelope and endpoint pair before repairing visible checksums only. */
 WW_EXPORT bool ping6wireRecalculateCarrierChecksums(sbuf_t *buf, const ping6_wire_config_t *config);
 

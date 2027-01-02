@@ -28,18 +28,24 @@ typedef struct packetgenerator_source_range_s
     uint8_t  _padding[7];
 } packetgenerator_source_range_t;
 
+enum
+{
+    kPacketGeneratorProtocolsPerSource = 255,
+    kPacketGeneratorPingVariantCount   = 10
+};
+
 typedef struct packetgenerator_tstate_s
 {
     packetgenerator_source_range_t *source_ranges;
-    uint32_t                     source_range_count;
-    uint32_t                     dest_addr_host;
-    uint32_t                     dest_addr_network;
-    uint32_t                     duration_ms;
-    uint16_t                     dest_port;
-    uint16_t                     src_port;
-    uint8_t                      protocol_mode;
-    bool                         src_port_random;
-    uint8_t                      _padding0;
+    uint32_t                        source_range_count;
+    uint32_t                        dest_addr_host;
+    uint32_t                        dest_addr_network;
+    uint32_t                        duration_ms;
+    uint16_t                        dest_port;
+    uint16_t                        src_port;
+    uint8_t                         protocol_mode;
+    bool                            src_port_random;
+    bool                            include_ping_variants;
 
     atomic_uint completed_workers;
 
@@ -47,12 +53,11 @@ typedef struct packetgenerator_tstate_s
     uint32_t packets_per_ip;
     uint64_t total_packets;
     size_t   total_packet_bytes;
-    size_t   bytes_per_source;
     size_t   bytes_per_source_repeat;
 
-    uint16_t fixed_packet_length;
-    uint16_t protocol_lengths[255];
-    uint32_t protocol_offsets[256];
+    // Offsets within one repeat, including a final end offset.
+    uint32_t packets_per_repeat;
+    uint32_t packet_offsets[kPacketGeneratorProtocolsPerSource + kPacketGeneratorPingVariantCount + 1];
 
     uint8_t                     *packet_bytes;
     packetgenerator_worker_state_t *workers;
@@ -71,7 +76,6 @@ enum packetgenerator_protocol_mode_e
 
 enum
 {
-    kPacketGeneratorProtocolsPerSource   = 255,
     kPacketGeneratorIpv4HeaderLength     = sizeof(struct ip_hdr),
     kPacketGeneratorTcpHeaderLength      = sizeof(struct tcp_hdr),
     kPacketGeneratorUdpHeaderLength      = sizeof(struct udp_hdr),

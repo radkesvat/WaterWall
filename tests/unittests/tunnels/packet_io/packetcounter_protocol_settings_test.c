@@ -1,5 +1,5 @@
 /*
- * Covers: PacketCounter protocol settings, IPv4 geometry, reports in both directions and Stop write failure.
+ * Covers: PacketCounter protocol settings, IPv4 geometry, Ping loss, reports in both directions and Stop write failure.
  * Cases: checkValid, checkInvalid, checkReport
  * CTest: waterwall.packetcounter_protocol_settings_unit
  */
@@ -83,14 +83,47 @@ static void submitPacket(tunnel_t *source, line_t *line, uint8_t ihl, uint16_t t
         tunnelPrevDownstreamPayload(source, line, buf);
 }
 
+static void submitPingVariants(tunnel_t *source, line_t *line)
+{
+    // Twenty requests of each checksum class fill protocol 1's aggregate
+    // expectation without supplying any replies or unreachable frames.
+    for (unsigned i = 0; i < 42; ++i)
+    {
+        sbuf_t  *buf    = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+        uint8_t *packet = sbufAppendSpaceInPlace(buf, 38);
+        memoryZero(packet, 38);
+        packet[0] = 0x45;
+        PUT_BE16(packet + 2, 38);
+        packet[8] = 64;
+        packet[9] = IP_PROTO_ICMP;
+        PUT_BE32(packet + 12, UINT32_C(0xc633640a));
+        packet[20] = 8; // Echo Request wrapping a native ICMP Echo Request
+        packet[28] = 8;
+        packet[36] = IP_PROTO_ICMP;
+        packet[37] = 1; // client
+        if (i == 40)
+            PUT_BE16(packet + 6, IP_MF);
+        if (i == 41)
+            packet[37] = 2; // server
+        require(calcFullPacketChecksum(packet, 38), "could not prepare Ping carrier");
+        if (i < 20)
+        {
+            packet[22] ^= 1U;
+            sbufSetRecalculateChecksum(buf, true); // Count the received bytes even when repair is pending.
+        }
+        tunnelPrevDownstreamPayload(source, line, buf);
+    }
+}
+
 typedef enum
 {
     kReportBeforeStop,
     kReportAtStop,
+    kReportPingVariants,
     kReportFailureAtStop
 } report_case_t;
 
-static void checkReportContents(const char *path);
+static void checkReportContents(const char *path, bool variants);
 
 static void checkReport(report_case_t scenario)
 {
@@ -103,6 +136,8 @@ static void checkReport(report_case_t scenario)
                                           "\"expected-packets-per-ip\":10,"
                                           "\"output-file\":\"packetcounter_protocol_settings_test_report.txt\"}");
     require(node.node_settings_json != NULL, "report fixture did not parse");
+    if (scenario == kReportPingVariants)
+        require(cJSON_AddBoolToObject(node.node_settings_json, "include-ping-variants", true), "missing Ping setting");
     discard remove(path);
 
     twf_packet_workers_t workers;
@@ -143,6 +178,8 @@ static void checkReport(report_case_t scenario)
         submitPacket(source, line, 5, 28, 0);
     submitPacket(source, line, 6, 28, 0); // IPv4 options
     submitPacket(source, line, 5, 28, IP_MF);
+    if (scenario == kReportPingVariants)
+        submitPingVariants(source, line);
     if (downstream)
     {
         // Shutdown before the reporting timer runs must still produce a report.
@@ -201,7 +238,7 @@ static void checkReport(report_case_t scenario)
         require(! dirExists(path), "could not unblock the report path");
     }
     else
-        checkReportContents(path);
+        checkReportContents(path, scenario == kReportPingVariants);
 
     applicationShutdownAdvancePhase(kApplicationShutdownDestroyingWorkers);
     contvarDestroy(&owner->control_condition);
@@ -221,7 +258,7 @@ static void checkReport(report_case_t scenario)
     memoryFree(node.type);
 }
 
-static void checkReportContents(const char *path)
+static void checkReportContents(const char *path, bool variants)
 {
     FILE *file = fopen(path, "rb");
     require(file != NULL, "report file was not written by Stop");
@@ -231,6 +268,20 @@ static void checkReportContents(const char *path)
     report[length] = '\0';
     require(fclose(file) == 0, "report file close failed");
 
+    if (variants)
+    {
+        require(strstr(report, "expected-total-packets: 130\n") && strstr(report, "received-total-packets: 62\n") &&
+                    strstr(report, "lost-total-packets: 100\n") && strstr(report, "unexpected-packets: 6\n"),
+                "variant totals, fragment or wrong role credited incorrectly");
+        require(strstr(report, "198.51.100.10 | 1 | 40 | 40 | 20 | 50.00%") &&
+                    strstr(report, "1 | ping-echo-request | 10 | 20 | 0\n") &&
+                    strstr(report, "1 | ping-echo-request-bad-checksum | 10 | 20 | 0\n") &&
+                    strstr(report, "1 | ping-echo-reply | 10 | 0 | 10\n"),
+                "duplicate requests masked loss or checksum variants were combined");
+        require(remove(path) == 0, "report file removal failed");
+        return;
+    }
+    require(! strstr(report, "ping-variant"), "ordinary report included Ping rows");
     require(strstr(report, "expected-total-packets: 30\n") != NULL, "report expected total is wrong");
     require(strstr(report, "received-total-packets: 22\n") != NULL, "report received total is wrong");
     require(strstr(report, "lost-total-packets: 20\n") != NULL, "report lost total is wrong");
@@ -281,6 +332,7 @@ int main(void)
     checkInvalid("true");
     checkReport(kReportBeforeStop);
     checkReport(kReportAtStop);
+    checkReport(kReportPingVariants);
     checkReport(kReportFailureAtStop);
 
     return 0;

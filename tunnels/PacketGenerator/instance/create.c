@@ -367,7 +367,13 @@ tunnel_t *packetgeneratorTunnelCreate(node_t *node)
         return NULL;
     }
 
-    state->packets_per_ip = 1;
+    if (! jsonObjectFieldStringsAreExact(settings, "include-ping-variants") ||
+        jsonGetObjectBoolean(settings, "include-ping-variants", &state->include_ping_variants) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: PacketGenerator->settings->include-ping-variants : expected a boolean");
+        packetgeneratorTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
 
     if (! packetgeneratorLoadSourceRanges(state, settings) || ! packetgeneratorLoadDestIpv4(state, settings) ||
         ! packetgeneratorLoadProtocolMode(state, settings) || ! packetgeneratorLoadPacketsPerIp(state, settings) ||

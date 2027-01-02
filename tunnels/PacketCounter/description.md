@@ -30,26 +30,27 @@ where packets arrive from its next-side peer.
 
 ## Minimal practical example
 
-These are node fragments; define the referenced neighboring nodes in the surrounding configuration.
+For an in-process check, use this node with the PacketGenerator example.
 
 ### Example
 
 ```json
 {
-  "name": "packet-counter",
+  "name": "count",
   "type": "PacketCounter",
   "settings": {
-    "source-ipv4-range": [
-      "8.8.8.0/24",
-      "1.1.1.0/24"
-    ],
-    "protocol-number": ["TCP", "UDP", 253],
-    "expected-packets-per-ip": 100,
-    "report-after-ms": 7000,
+    "source-ipv4-range": "198.51.100.10/32",
+    "protocol-number": "ICMP",
+    "include-ping-variants": true,
+    "expected-packets-per-ip": 1,
+    "report-after-ms": 3000,
     "output-file": "packet-counter-report.txt"
   }
 }
 ```
+
+Expect 11 packets and zero loss. Protocol 1 includes one ordinary ICMP packet and four
+Ping variants. Protocols 58 and 41 each include three Ping6 variants.
 
 ## Configuration
 
@@ -57,7 +58,8 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 - `source-ipv4-range`: required IPv4 CIDR range or list of ranges to track
 - `protocol-number`: required `TCP`, `UDP`, `ICMP`, `ALL`, integer 0–255, or a nonempty mixed array of names and integers; duplicates are invalid, and `ALL` is valid only alone (selecting 0–254)
-- `expected-packets-per-ip`: optional positive expected count per selected protocol and source IP, default `1`; received counts may exceed it
+- `include-ping-variants` is an optional boolean. It defaults to `false`. Set it to `true` to count the ten PacketGenerator Ping and Ping6 variants separately.
+- `expected-packets-per-ip` is a positive integer, default `1`. It applies to each selected base protocol and each enabled variant per source IP.
 - `report-after-ms`: optional positive report delay, default `1000`; set it longer than the sender duration plus any expected tunnel delay/reordering window
 - `output-file`: report path, default `packet-counter-report.txt`
 
@@ -65,13 +67,34 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 ### Pairing With `PacketGenerator`
 
-- For any sender mode, including `ALL`, set receiver `expected-packets-per-ip` to sender `packets-per-ip`.
-- The receiver multiplies by the selected protocol count for expected totals, reports one total row per IP, and lists each selected protocol beneath it in array order (numeric order for `ALL`).
-- Excess packets remain in received counts; loss is summed by protocol, so excess on one does not hide another's shortfall.
+Use the same `source-ipv4-range`, `protocol-number` and `include-ping-variants` on both nodes.
+Set `expected-packets-per-ip` to the sender's `packets-per-ip`. Enabling variants adds ten
+expected packets per source per repeat, even for an array or `ALL`. The counter includes
+protocols 1, 58 and 41 automatically for these variants.
 
-Each input must contain exactly one IPv4 packet. Invalid header lengths,
-truncated packets and trailing bytes count as `unexpected-packets`.
-Each valid fragment counts separately. The counter does not verify checksums.
+### Counting Ping variants
+
+With `include-ping-variants` enabled, the counter checks unfragmented IPv4 packets for the
+formats listed under PacketGenerator. It checks the type, code, trailer, native TCP, UDP or
+ICMP length and, for protocol 41, the inner IPv6 addresses. It uses the received checksum to
+distinguish valid Echo Requests from those with incorrect checksums. Other traffic with the
+same format can also match.
+
+Each packet counts once. If no variant matches, the counter uses the selected base protocol
+or records the packet under `unexpected-packets` if that protocol was not selected.
+
+### Packet and report handling
+
+Each input must contain exactly one IPv4 packet. Invalid header lengths, truncated packets,
+trailing bytes and sources outside the configured ranges count as `unexpected-packets`.
+Each valid fragment counts separately under the base protocol rules.
+Base protocol counting does not verify checksums.
+
+The report lists each source total and its outer IPv4 protocol rows in selection order
+(numeric order for `ALL`). These totals include the matched variants. A separate table
+lists each enabled variant by name and protocol for each source, with expected, received
+and lost counts. The counter keeps excess arrivals in `received` and calculates loss
+separately for each base protocol and variant. An extra request cannot hide a missing reply.
 
 When `report-after-ms` expires, PacketCounter writes the report to
 `output-file` and requests shutdown of the WaterWall process. Packet-line

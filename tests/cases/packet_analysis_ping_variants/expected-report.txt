@@ -1,0 +1,28 @@
+source-ip-count: 2
+selected-protocol-count: 4
+expected-total-packets: 44
+received-total-packets: 44
+lost-total-packets: 0
+unexpected-packets: 0
+198.51.100.0 | total | 22 | 22 | 0
+198.51.100.0 | 17 | 2 | 2 | 0
+198.51.100.0 | 1 | 8 | 8 | 0
+198.51.100.0 | 58 | 6 | 6 | 0
+198.51.100.0 | 41 | 6 | 6 | 0
+198.51.100.1 | total | 22 | 22 | 0
+198.51.100.1 | 17 | 2 | 2 | 0
+198.51.100.1 | 1 | 8 | 8 | 0
+198.51.100.1 | 58 | 6 | 6 | 0
+198.51.100.1 | 41 | 6 | 6 | 0
+source-ip | protocol-number | ping-variant | expected | received | lost
+198.51.100.0 | 1 | ping-echo-request | 2 | 2 | 0
+198.51.100.0 | 1 | ping-echo-reply | 2 | 2 | 0
+198.51.100.0 | 1 | ping-port-unreachable | 2 | 2 | 0
+198.51.100.0 | 1 | ping-echo-request-bad-checksum | 2 | 2 | 0
+198.51.100.0 | 58 | ping6-direct-echo-request | 2 | 2 | 0
+198.51.100.0 | 58 | ping6-direct-echo-reply | 2 | 2 | 0
+198.51.100.0 | 58 | ping6-direct-echo-request-bad-checksum | 2 | 2 | 0
+198.51.100.0 | 41 | ping6-in-ipv4-echo-request | 2 | 2 | 0
+198.51.100.0 | 41 | ping6-in-ipv4-echo-reply | 2 | 2 | 0
+198.51.100.0 | 41 | ping6-in-ipv4-echo-request-bad-checksum | 2 | 2 | 0
+198.51.100.1 | 41 | ping6-in-ipv4-echo-request-bad-checksum | 2 | 2 | 0
