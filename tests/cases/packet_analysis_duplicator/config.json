@@ -1,0 +1,54 @@
+{
+  "name": "packet-analysis-duplicator",
+  "nodes": [
+    {
+      "name": "sender",
+      "type": "PacketGenerator",
+      "settings": {
+        "source-ipv4-range": "198.51.100.10/32",
+        "dest-ipv4": "203.0.113.10",
+        "protocol-number": "ICMP",
+        "duration-ms": 100,
+        "packets-per-ip": 6
+      },
+      "next": "duplicate"
+    },
+    {
+      "name": "duplicate",
+      "type": "PacketDuplicator",
+      "settings": {
+        "upstreams": [
+          { "node": "counter", "ttl": 0, "invalid-checksum": true },
+          { "node": "mark-second", "ttl": 255 }
+        ]
+      }
+    },
+    {
+      "name": "counter",
+      "type": "PacketCounter",
+      "settings": {
+        "source-ipv4-range": "198.51.100.10/31",
+        "protocol-number": "ICMP",
+        "expected-packets-per-ip": 6,
+        "report-after-ms": 900
+      },
+      "next": "count-return"
+    },
+    {
+      "name": "mark-second",
+      "type": "IpOverrider",
+      "settings": { "up": { "source-ip": { "ipv4": "198.51.100.11" } } },
+      "next": "turn"
+    },
+    {
+      "name": "turn",
+      "type": "Bridge",
+      "settings": { "pair": "count-return" }
+    },
+    {
+      "name": "count-return",
+      "type": "Bridge",
+      "settings": { "pair": "turn" }
+    }
+  ]
+}

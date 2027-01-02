@@ -94,6 +94,15 @@ if(TARGET SynReply)
   )
 endif()
 
+if(TARGET PacketDuplicator AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  waterwall_add_native_executable(packetduplicator_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetduplicator_test.c)
+  target_link_libraries(packetduplicator_test PRIVATE PacketDuplicator ww)
+  target_link_options(packetduplicator_test PRIVATE "-Wl,--wrap=nodemanagerGetConfigNodeByName" "-Wl,--wrap=fastRand32")
+  add_waterwall_unit_test(waterwall.packetduplicator_unit packetduplicator_test
+    "unit;tunnels;packet;topology;configuration;checksum;lifecycle")
+endif()
+
 if(TARGET PacketSplitStream AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
   waterwall_add_native_executable(packetsplitstream_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetsplitstream_test.c)

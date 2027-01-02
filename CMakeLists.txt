@@ -219,6 +219,7 @@ option(INCLUDE_CONNECTION_TO_PACKETS    "link ConnectionToPackets staticly to th
 option(INCLUDE_STREAM_TO_PACKETS        "link StreamToPackets staticly to the core"                                 TRUE)
 option(INCLUDE_PACKETS_TO_STREAM        "link PacketsToStream staticly to the core"                                 TRUE)
 option(INCLUDE_PACKET_SPLIT_STREAM      "link PacketSplitStream staticly to the core"                               TRUE)
+option(INCLUDE_PACKET_DUPLICATOR        "link PacketDuplicator statically to the core"                              TRUE)
 option(INCLUDE_LAYER3_IP_ROUTING_TABLE  "link Layer3IpRoutingTable staticly to the core"                            FALSE)
 option(INCLUDE_IP_OVERRIDER             "link IpOverrider staticly to the core"                                     TRUE)
 option(INCLUDE_IP_MANIPULATOR           "link IPManipulator staticly to the core"                                   TRUE)
@@ -787,6 +788,12 @@ if(INCLUDE_PACKET_SPLIT_STREAM)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PacketSplitStream)
   target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PacketSplitStream)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} PacketSplitStream)
+endif()
+
+if(INCLUDE_PACKET_DUPLICATOR)
+  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_PACKET_DUPLICATOR=1)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/PacketDuplicator)
+  target_link_libraries(${WATERWALL_APPLICATION_TARGET} PacketDuplicator)
 endif()
 
 #raw socket

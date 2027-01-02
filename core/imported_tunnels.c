@@ -85,6 +85,10 @@ static IMPORTED_TUNNEL_REGISTRATION_BOUNDARY void registerImportedTunnel(node_t 
 #include "PacketSplitStream/interface.h"
 #endif
 
+#ifdef INCLUDE_PACKET_DUPLICATOR
+#include "PacketDuplicator/interface.h"
+#endif
+
 #ifdef INCLUDE_STREAM_TO_PACKETS
 #include "StreamToPackets/interface.h"
 #endif
@@ -518,6 +522,10 @@ ww_startup_result_t loadImportedTunnelsIntoCore(void)
 
 #ifdef INCLUDE_PACKET_SPLIT_STREAM
     USING(PacketSplitStream);
+#endif
+
+#ifdef INCLUDE_PACKET_DUPLICATOR
+    USING(PacketDuplicator);
 #endif
 
 #ifdef INCLUDE_STREAM_TO_PACKETS
