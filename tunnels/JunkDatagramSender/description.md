@@ -68,7 +68,9 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 - `packet-count-perline-max` `(integer, optional)`
   Maximum number of junk packets generated each time an upstream payload triggers junk sending.
-  Default: `1`
+  The default is `1`. Setting both `packet-count-perline-min` and
+  `packet-count-perline-max` to `0` disables generation.
+  If you set only the maximum to `0`, the node raises it to the default minimum of `1`.
 
 - `resend-again-times` `(integer, optional)`
   Number of upstream payload callbacks that trigger junk sending before forwarding the real payload. For example, `2` means the first and second upstream payloads each send a junk batch first. Default `1`; `0` disables junk sending.
