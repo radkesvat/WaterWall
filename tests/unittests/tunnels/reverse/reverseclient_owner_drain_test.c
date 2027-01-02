@@ -594,6 +594,8 @@ static void testOpeningWindow(bool report_est)
     reverseclientRefill(fixture.reverse, 0);
     reverseclientRefill(fixture.reverse, 0);
     require(state->refill.connecting_count == 4, "refill duplicated or exceeded its bounded window");
+    require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0,
+            "a queued opening reserved a line before its owner turn");
     discard wloopProcessEvents(getWorkerLoop(0), 0);
     if (report_est)
     {
@@ -612,6 +614,8 @@ static void testOpeningWindow(bool report_est)
                     reverseclientOwnedPairCount(fixture.reverse, 0) == 4,
                 "ordinary concurrent opens waited for remote Est or escaped the window");
     }
+    require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == fixture.upstream_init_count,
+            "each connecting or unused spare must own exactly one line");
     for (reverseclient_pair_t *pair = state->owned_pairs; pair != NULL; pair = pair->next)
     {
         const uint64_t deadline = localidletableTestGetDeadline(pair->idle_handle);
@@ -1154,7 +1158,7 @@ static void testStartupPause(startup_pause_case_e mode)
     if (mode == kStartupPauseClose)
     {
         require(fixture.held_at_init && fixture.delivered_buffers == 0 && activeFixtureCount(&fixture) == 0 &&
-                    masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == (fixture.replacement ? 2 : 0) &&
+                    masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == (fixture.replacement ? 1 : 0) &&
                     fixture.upstream_finish_count == 1 && fixture.downstream_finish_count == 0,
                 "Finish after a held Init leaked retained input, owned lines or reflected Finish");
     }
@@ -1203,26 +1207,32 @@ static void testActivationBeforeEst(bool est_between_fragments)
     if (est_between_fragments)
     {
         tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, 2));
-        require(currentPair(&fixture)->phase == kReverseClientPairConnecting && state->refill.connecting_count == 1 &&
-                    state->refill.unused_count == 0 && fixture.downstream_init_count == 0,
+        require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 1 &&
+                    state->refill.connecting_count == 1 && state->refill.unused_count == 0 &&
+                    fixture.downstream_init_count == 0,
                 "partial activation changed connection accounting or opened the destination");
         tunnelPrevDownstreamEst(fixture.next, fixture.upstream_line);
         tunnelPrevDownstreamEst(fixture.next, fixture.upstream_line);
-        require(state->refill.connecting_count == 0 && state->refill.unused_count == 1,
-                "repeated Est changed unused connection accounting");
+        require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 1 &&
+                    state->refill.connecting_count == 0 && state->refill.unused_count == 1,
+                "repeated Est changed connection accounting or allocated a destination");
         offset = 2;
     }
     tunnelPrevDownstreamPayload(
         fixture.next, fixture.upstream_line, activationPart(bytes + offset, sizeof(bytes) - offset));
+    require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 2 &&
+                currentPair(&fixture)->destination_line == fixture.downstream_line &&
+                fixture.downstream_init_count == 1,
+            "complete activation did not open exactly one destination");
     settleActivation(&fixture);
-    require(currentPair(&fixture)->phase == kReverseClientPairActive && fixture.downstream_init_count == 1 &&
-                fixture.application_length == 4 && memcmp(fixture.application, "head", 4) == 0,
+    require(fixture.application_length == 4 && memcmp(fixture.application, "head", 4) == 0,
             "activation depended on Est or lost its coalesced application body");
     tunnelPrevDownstreamEst(fixture.next, fixture.upstream_line);
     tunnelPrevDownstreamEst(fixture.next, fixture.upstream_line);
-    require(currentPair(&fixture)->phase == kReverseClientPairActive && state->refill.connecting_count == 1 &&
-                state->refill.unused_count == 0 && atomicLoadU32Relaxed(&ts->active_pairs) == 1 &&
-                activeFixtureCount(&fixture) == 1 && fixture.handshake_count == 1 && fixture.downstream_init_count == 1,
+    require(fixture.replacement && masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 3 &&
+                state->refill.connecting_count == 1 && state->refill.unused_count == 0 &&
+                atomicLoadU32Relaxed(&ts->active_pairs) == 1 && activeFixtureCount(&fixture) == 1 &&
+                fixture.handshake_count == 1 && fixture.downstream_init_count == 1,
             "late/repeated Est repeated protocol work or changed active/replacement connection accounting");
     quiesceAndDrain(&fixture);
     require(state->refill.connecting_count == 0 && state->refill.unused_count == 0 &&
@@ -1245,8 +1255,9 @@ static void testFragmentedActivation(uint32_t size)
         uint32_t count = offset < 4 ? 1 : min(137U, size - offset);
         tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes + offset, count));
         offset += count;
-        require(fixture.downstream_init_count == (offset == size ? 1U : 0U),
-                "destination opened before activation completed");
+        require(fixture.downstream_init_count == (offset == size ? 1U : 0U) &&
+                    masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == (offset == size ? 2U : 1U),
+                "destination checkout and Init must wait for the full activation, even without a body");
         if (offset < kReverseActivationHeaderSize)
             tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, 0));
         require(tunnelInputBytes(fixture.reverse, fixture.upstream_line, false) ==
@@ -1482,7 +1493,8 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
     {
         require(lineIsAlive(destination), "source EOF prematurely retired the destination");
         reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(destination, fixture.reverse))->pair;
-        require(pair && ! pair->transport_line && pair->drain.timer,
+        require(pair && ! pair->transport_line && pair->drain.timer &&
+                    masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 1,
                 "drain retained a departed source or lacked a timer");
         const uint64_t deadline = pair->drain.deadline_ms;
         tunnelHoldPressure(fixture.prev, destination, true);
@@ -1532,8 +1544,9 @@ static void testInitialBodyLimit(void)
     memorySet(sbufGetMutablePtr(buf) + 4, 'x', kReverseClientPendingBytes + 1);
     sbufSetLength(buf, kReverseClientPendingBytes + 5);
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, buf);
-    require(activeFixtureCount(&fixture) == 0 && fixture.downstream_init_count == 0 && fixture.delivered_buffers == 0,
-            "oversized retained initial body opened the destination or escaped its budget");
+    require(activeFixtureCount(&fixture) == 0 && fixture.downstream_init_count == 0 && fixture.delivered_buffers == 0 &&
+                fixture.upstream_abort_count == 1 && masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0,
+            "oversized initial body must abort the spare without starting or retaining a destination");
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -1770,6 +1783,8 @@ static void testMultiworkerStartup(void)
     require(atomicLoadExplicit(&fixture.startup_ready[0], memory_order_acquire),
             "startup did not create its first pair on worker 0");
     waitForFlag(&fixture.startup_ready[1], "startup did not create its first pair on worker 1");
+    require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 2,
+            "the two worker spares checked out more than their transports");
 
     // Let the real worker return from its admitted turn before running either hook.
     worker_t *other = getWorker(1);

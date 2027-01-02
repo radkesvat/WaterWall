@@ -11,8 +11,8 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 When the server assigns a user to a spare, the client initializes the
 local destination through Bridge and forwards data in both directions.
 
-The client publishes TCP on both of its owned lines before initializing
-their respective branches.
+Each spare uses one outbound line. The client creates the local line on
+activation. It selects TCP on each line before starting that branch.
 
 ## Typical placement
 
@@ -123,7 +123,9 @@ front of them must use the same `reverse-secret-length` and `reverse-secret`.
 - Once assigned, opens a line at the paired service Bridge and forwards payload in both directions.
 - Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
-The client owns both lines. Each starts upstream. The client sends returning data upstream on the other line and holds the corresponding source while its consumer is paused.
+After activation, `ReverseClient` owns both lines. Each starts upstream.
+The client sends returning data upstream on the other line and holds the
+corresponding source while its consumer is paused.
 
 ### Detailed Behavior
 
@@ -145,10 +147,9 @@ refill. Est alone does not reset the delay.
 
 #### How a reverse connection is created
 
-For each spare reverse connection, `ReverseClient` creates two internal lines:
-
-- one line that goes to the next node and carries the real transport
-- one destination line that starts at the paired service Bridge on activation
+`ReverseClient` opens a transport line through the next node for each spare.
+The spare keeps only this line while connecting, waiting for assignment
+or receiving a partial activation prefix.
 
 After outbound `Init`, the client sends one handshake as soon as the
 transport can accept it, without waiting for `Est`. The client checks
@@ -170,11 +171,12 @@ WaterWall holds a split header until all four bytes arrive. The client
 skips padding as it arrives. An invalid length or a connection ending
 mid-prefix fails activation. Fragments share the original spare deadline.
 
-Once the prefix is complete, the client removes the spare deadline, moves
-the link from connecting or unused to active, requests a replacement and
-initializes the local destination through Bridge. The destination can send
-a greeting before the user writes anything. Only application bytes reach
-the destination, including bytes received alongside the prefix.
+Once the prefix is complete and any accompanying application bytes fit
+the replay limits, the client removes the spare deadline and creates the
+local line. It marks the link active, requests a replacement and initializes
+the destination through the paired service Bridge. The destination can
+send a greeting before the user writes anything. Only application bytes
+reach the destination, including bytes received alongside the prefix.
 
 During destination Init and initial replay, `ReverseClient` queues new input
 behind the initial body. Together these buffers can retain 2 MiB of payload

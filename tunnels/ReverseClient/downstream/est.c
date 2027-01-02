@@ -8,14 +8,13 @@ void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
     reverseclient_pair_t         *pair   = ((reverseclient_lstate_t *) lineGetState(l, t))->pair;
     reverseclient_worker_state_t *worker = &ts->workers[lineGetWID(l)];
 
-    if (pair->closing || l == pair->destination_line || pair->phase != kReverseClientPairConnecting ||
-        ! tunnelCanSend(t, l, true))
+    if (pair->closing || pair->destination_line || pair->spare_established || ! tunnelCanSend(t, l, true))
     {
         return;
     }
 
     spareMarkEstablished(&worker->refill);
-    pair->phase = kReverseClientPairUnused;
+    pair->spare_established = true;
 
     LOGD("ReverseClient: connected, wid: %d unused: %u active: %u",
          lineGetWID(l),

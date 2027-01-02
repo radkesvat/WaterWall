@@ -184,8 +184,16 @@ void reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input)
         return;
     }
 
-    assert(pair->phase == kReverseClientPairConnecting || pair->phase == kReverseClientPairUnused);
     assert(pair->idle_handle != NULL);
+    if (! pair->handshake_submitted || reverseclientHandshakeQueued(pair))
+    {
+        const bool has_input = inputLength(input) != 0;
+        inputDrop(input);
+        if (has_input)
+            reverseclientClosePair(pair, kReverseClientCloseInternal);
+        return;
+    }
+
     stream_input_t *stream = inputStream(input);
     streamDiscardEmpty(stream);
     if (! consumeActivation(pair, stream))
@@ -196,6 +204,9 @@ void reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input)
      * same allocation, including in Debug. The destination can still owe
      * the bytes after the transport retires. */
     reverseclient_activation_t *activation = &pair->activation;
+    bufferbudgetInit(
+        &activation->budget,
+        (buffer_budget_cost_t) {.bytes = kReverseClientPendingBytes, .charge = kReverseClientPendingCharge});
     if (inputHasItem(input))
     {
         sbuf_t *buf = inputTake(input);
@@ -209,9 +220,9 @@ void reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input)
         activation->initial_payload = buf;
     }
 
-    reverseclientMarkActive(pair);
-    activation->dispatching          = true;
-    const reverseclient_tstate_t *ts = tunnelGetState(pair->t);
-    tunnelSelectUpstreamInit(pair->t, pair->destination_line, ts->destination_entry);
+    bufferqueueInitEmpty(&activation->pending);
+    bufferqueueAttachBudget(&activation->pending, &activation->budget);
+    activation->dispatching = true;
+    reverseclientActivate(pair);
     refreshPair(pair);
 }

@@ -13,17 +13,9 @@ input_result_t reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *line, i
         tunnelNextUpstreamPayload(t, pair->transport_line, inputTake(input));
         return kInputReady;
     }
-    if (pair->phase == kReverseClientPairActive && ! pair->activation.dispatching)
+    if (pair->destination_line && ! pair->activation.dispatching)
     {
         tunnelNextUpstreamPayload(t, pair->destination_line, inputTake(input));
-        return kInputReady;
-    }
-    if (! pair->handshake_submitted || reverseclientHandshakeQueued(pair))
-    {
-        const bool has_input = inputLength(input) != 0;
-        inputDrop(input);
-        if (has_input)
-            reverseclientClosePair(pair, kReverseClientCloseInternal);
         return kInputReady;
     }
     reverseclientReceiveActivation(pair, input);
