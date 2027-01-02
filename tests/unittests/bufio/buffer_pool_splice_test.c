@@ -732,7 +732,6 @@ static void testDiscard(void)
 
 static void testOrdinaryRecharge(void)
 {
-#ifndef WW_SPLICE_POOL_BYPASS_TEST
     static const uint32_t widths[]              = {1, 2, 3, 4, 8, 256};
     sbuf_t *(*const getters[])(buffer_pool_t *) = {
         bufferpoolGetLargeBuffer, bufferpoolGetSmallBuffer, bufferpoolGetMediumBuffer};
@@ -740,7 +739,7 @@ static void testOrdinaryRecharge(void)
     for (size_t w = 0; w < ARRAY_SIZE(widths); ++w)
     {
         fixture_t      fixture = makeFixture(widths[w]);
-        const uint32_t batch   = min(widths[w], 4U);
+        const uint32_t batch   = BYPASS_BUFFERPOOL ? 1U : min(widths[w], 4U);
         for (size_t tier = 0; tier < ARRAY_SIZE(getters); ++tier)
         {
             sbuf_t *buffers[8];
@@ -755,9 +754,14 @@ static void testOrdinaryRecharge(void)
             for (uint32_t i = 0; i < batch * 2U; ++i)
                 bufferpoolReuseBuffer(fixture.first, buffers[i]);
         }
+        if (BYPASS_BUFFERPOOL)
+        {
+            uint32_t large, medium, small;
+            bufferpoolCachedTierCountsForTest(fixture.first, &large, &small, NULL, &medium);
+            require(! large && ! medium && ! small, "bypassed pool cached an ordinary buffer");
+        }
         destroyFixture(&fixture);
     }
-#endif
 }
 
 static void testConstructionFailure(void)

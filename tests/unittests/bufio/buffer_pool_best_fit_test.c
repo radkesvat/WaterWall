@@ -1,6 +1,6 @@
 /*
  * Covers: buffer pool best fit.
- * Cases: testBestFitQuery, testMediumPoolGeometry, testIndependentSizing, testLowProfilePoolWidths,
+ * Cases: testBestFitQuery, testEqualTierOrder, testMediumPoolGeometry, testIndependentSizing, testLowProfilePoolWidths,
  * testWorkerCacheRetention, testDevicePoolGeometry, testMasterPoolNonAllocatingCheckout
  * CTest: waterwall.buffer_pool_best_fit_unit
  */
@@ -144,6 +144,37 @@ static void testBestFitQuery(void)
     checkBestFitQuery(pool, 4096, 0, 4096, 32, true);
     checkBestFitQuery(pool, 4096, 33, 4096, 64, true);
     checkBestFitQuery(pool, 4096, 65, 4096, 96, true);
+    bufferpoolDestroy(pool);
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+    {
+        masterpoolMakeEmpty(masters[i]);
+        masterpoolDestroy(masters[i]);
+    }
+}
+
+static void testEqualTierOrder(void)
+{
+    master_pool_t *masters[3];
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        masters[i] = masterpoolCreateWithCapacity(8);
+    buffer_pool_t *pool = bufferpoolCreate(masters[0], masters[1], masters[2], 3, 256, 256, 256, 256, 256);
+    require(pool != NULL, "equal-tier pool construction failed");
+    bufferpoolUpdateAllocationPaddings(pool, 64, 64, 64, 64);
+
+    // Best fit starts in small. Recycling the identical geometry selects large.
+    sbuf_t *first = bufferpoolGetBestFit(pool, 1, 64);
+    bufferpoolReuseBuffer(pool, first);
+    uint32_t large, medium, small;
+    bufferpoolCachedTierCountsForTest(pool, &large, &small, NULL, &medium);
+    require(large == 1 && medium == 0 && small == 2, "equal-tier checkout or recycle order changed");
+
+    sbuf_t *a = bufferpoolGetMediumBuffer(pool);
+    sbuf_t *b = bufferpoolGetLargeBuffer(pool);
+    bufferpoolCachedTierCountsForTest(pool, &large, &small, NULL, &medium);
+    require(a == first && large == 0 && medium == 0 && small == 1,
+            "a cache miss skipped an identical tier or borrowed in the wrong order");
+    bufferpoolReuseBuffer(pool, a);
+    bufferpoolReuseBuffer(pool, b);
     bufferpoolDestroy(pool);
     for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
     {
@@ -490,6 +521,7 @@ int main(void)
     testDevicePoolGeometry();
     testIndependentSizing();
     testBestFitQuery();
+    testEqualTierOrder();
     testLowProfilePoolWidths();
     testWorkerCacheRetention();
     const uint32_t profiles[] = {kRamProfileS1Memory,

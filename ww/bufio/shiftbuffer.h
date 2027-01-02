@@ -162,16 +162,8 @@ static inline bool sbufTryComputeCapacityWithin(uint64_t minimum_capacity, uint1
     }
 
     // Bounded above by UINT32_MAX, so the round-up below cannot wrap a uint64_t.
-    uint64_t capacity = minimum_capacity;
-    if (capacity != 0 && (capacity % (uint64_t) kCpuLineCacheSize) != 0)
-    {
-        if (capacity < (uint64_t) kCpuLineCacheSize)
-        {
-            capacity = (uint64_t) kCpuLineCacheSize;
-        }
-        capacity = (capacity + (uint64_t) kCpuLineCacheSizeMin1) & ~(uint64_t) kCpuLineCacheSizeMin1;
-    }
-
+    const uint64_t mask     = kCpuLineCacheSizeMin1;
+    const uint64_t capacity = (minimum_capacity + mask) & ~mask;
     const uint64_t total = capacity + aligned_pad;
     if (total > (uint64_t) UINT32_MAX)
     {
@@ -731,12 +723,10 @@ static inline void sbufWriteBuf(sbuf_t *restrict const to, const sbuf_t *restric
  */
 WW_MUST_USE static inline sbuf_t *sbufReserveSpace(sbuf_t *const b, const size_t bytes)
 {
-    size_t current_length = sbufGetLength(b);
-
     if (sbufGetWritableCapacity(b) < bytes)
     {
-        size_t   needed_writable = max(current_length, bytes);
-        sbuf_t  *bigger_buf      = sbufCreateWithPadding(needed_writable, b->initial_headroom);
+        const size_t current_length = sbufGetLength(b);
+        sbuf_t      *bigger_buf     = sbufCreateWithPadding(bytes, b->initial_headroom);
         sbufSetLength(bigger_buf, current_length);
         sbufWriteBuf(bigger_buf, b, current_length);
         sbufSetRecalculateChecksum(bigger_buf, sbufGetRecalculateChecksum(b));

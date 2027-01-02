@@ -9,26 +9,9 @@
 #include "shiftbuffer.h"
 #include "wlibc.h"
 
-/*
-    A growable pool
-
-    preallocates (n) number of buffers at each call to charge(),
-
-    users select a buffer tier or call bufferpoolGetBestFit(), and later call bufferpoolReuseBuffer when
-    they are done with the buffer.
-
-    recharing is done autmatically and internally.
-
-    This is the most memory consuming part of the program, and also the preallocation length really
-    depends on where you want to use this program, on a mobile phone or on a 16 core server?
-
-    so the pool width is affected by ww memory profile
-
-    for performance reasons, this pool dose not inherit from generic_pool, so 80% of the code is the same
-    but also it has its own differences ofcourse
-
-*/
-
+/* Each owner refills an empty ordinary tier from its shared master in
+ * batches of at most four. Buffers can return on a different worker.
+ * Only matching payload capacity and initial headroom permit reuse. */
 typedef struct buffer_pool_s buffer_pool_t;
 
 /**
@@ -36,7 +19,7 @@ typedef struct buffer_pool_s buffer_pool_t;
  * @param mp_large The master pool for large buffers.
  * @param mp_medium The master pool for medium helper buffers.
  * @param mp_small The master pool for small buffers.
- * @param bufcount The number of buffers to preallocate.
+ * @param bufcount Positive local cache width. Each tier holds up to twice this many pointers.
  * @param large_buffer_size The size of each large buffer.
  * @param medium_buffer_size The size of each medium helper buffer.
  * @param small_buffer_size The size of each small buffer.
