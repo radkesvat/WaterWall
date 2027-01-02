@@ -295,6 +295,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
             "external node and host disagree on tunnel state offset or alignment");
     require(snapshot.worker_size == sizeof(worker_t) && snapshot.worker_wid_offset == offsetof(worker_t, wid),
             "external node and host disagree on worker array stride or worker ID offset");
+    require(snapshot.tcp_pcb_size == sizeof(struct tcp_pcb) &&
+                snapshot.tcp_snd_buf_offset == offsetof(struct tcp_pcb, snd_buf),
+            "external node and host disagree on the TCP PCB layout used by tcp_sndbuf");
     node_t          source = {.type                  = (char *) "HostSource",
                               .flags                 = kNodeFlagChainHead,
                               .layer_group           = kNodeLayerAnything,

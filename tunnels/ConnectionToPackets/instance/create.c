@@ -185,6 +185,12 @@ bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings)
     }
     ts->mtu = (uint32_t) mtu;
 
+    if (! wwLwipBridgeReadCongestionControl(settings, &ts->tcp_congestion_control))
+    {
+        LOGF("ConnectionToPackets: tcp-congestion-control must be specified at most once as classic, bbr or bbr3");
+        return false;
+    }
+
     /*
      * This node is IPv4-only by design, not pending IPv6 support, so `only-ipv4`
      * is the sole accepted strategy rather than merely the default.

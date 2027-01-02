@@ -69,9 +69,9 @@ static void caseMissingAuthority(void)
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
 
-static void caseConnectionMtu(uint16_t core_mtu, const char *settings, uint16_t expected)
+static void caseConnectionSettings(uint16_t core_mtu, const char *settings, uint16_t expected_mtu, uint8_t expected_cc)
 {
-    testCaseSet("WireGuardServer and its embedded packet interface share the resolved MTU");
+    testCaseSet("WireGuardServer passes the resolved MTU and TCP controller to its embedded PTC");
     wg_server_fixture_t f;
     wgServerFixtureBase(&f, 1);
     CORE_DEFAULT_MTU = core_mtu;
@@ -81,8 +81,9 @@ static void caseConnectionMtu(uint16_t core_mtu, const char *settings, uint16_t 
                    f.state->controller_node.node_settings_json == f.server_node.node_settings_json,
                "connection helpers lost their borrowed settings");
     const ptc_tstate_t *ptc = tunnelGetState(f.state->ptc_node.instance);
-    twfRequireEqualU32(f.state->engine.padding_mtu, expected, "connection-mode padding MTU");
-    twfRequireEqualU32(ptc->mtu, expected, "embedded PTC MTU");
+    twfRequireEqualU32(f.state->engine.padding_mtu, expected_mtu, "connection-mode padding MTU");
+    twfRequireEqualU32(ptc->mtu, expected_mtu, "embedded PTC MTU");
+    twfRequireEqualU32(ptc->tcp_congestion_control, expected_cc, "embedded PTC TCP controller");
     twfRequireEqualU32(CORE_DEFAULT_MTU, core_mtu, "server changed the core MTU");
     if (*settings == '\0')
         twfRequire(! cJSON_HasObjectItem(f.server_node.node_settings_json, "mtu"), "server changed shared settings");
@@ -712,9 +713,12 @@ int main(void)
             caseBusyOutput(true, settlement, false);
     }
     caseMissingAuthority();
-    caseConnectionMtu(1500, "", 1420);
-    caseConnectionMtu(1280, "", 1280);
-    caseConnectionMtu(1280, ",\"mtu\":1440", 1440);
+    caseConnectionSettings(1500, "", 1420, TCP_CC_BBR3);
+    caseConnectionSettings(1280, "", 1280, TCP_CC_BBR3);
+    caseConnectionSettings(1280, ",\"mtu\":1440", 1440, TCP_CC_BBR3);
+    caseConnectionSettings(1500, ",\"tcp-congestion-control\":\"classic\"", 1420, TCP_CC_CLASSIC);
+    caseConnectionSettings(1500, ",\"tcp-congestion-control\":\"bbr3\"", 1420, TCP_CC_BBR3);
+    casePartialConstruction(1, ",\"tcp-congestion-control\":\"unknown\"");
     caseLastDispatchSlot();
     caseLocalCarrierAdmission();
     caseCarrierAdmissionAndDetach();

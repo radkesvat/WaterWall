@@ -136,8 +136,12 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 | `port` | no | `dest_context->port` | Integer destination port in `1` .. `65535`, or the exact string `dest_context->port` to keep the incoming destination port. |
 | `mtu` | no | core `misc.mtu` | Raw IP MTU of the virtual netifs. Valid range `576` .. `9000`. TCP derives its send MSS from it; UDP fragments above it. An inherited core value outside the range is a configuration error, not something to round into range. Core `misc.mtu` is itself validated as a whole number in `68` .. `65535` before it is stored, so it can no longer wrap into a different MTU or into zero. |
 | `dns-behaviour` | no | Native lookup with `only-ipv4` | Controls local lookup and DNS transport. Enabled resolution requires `only-ipv4`, or `core-settings` when core also selects it. |
+| `tcp-congestion-control` | no | `"bbr3"` | Selects the TCP congestion controller for uploads toward the packet network. Specify the field at most once using the exact string `"classic"`, `"bbr"` (BBRv1) or `"bbr3"` (BBRv3). |
 | `tcp-connect-timeout-ms` | no | `30000` | Deadline for the active TCP open. On expiry the line is closed toward the previous node. |
 | `max-pending-bytes` | no | `262144` | Pending-data budget before connection establishment or while lwIP's send window is full. Valid range `1024` .. `67108864`. Admission adds 2–16 MiB of delivery headroom based on the RAM profile. Passing the combined bound closes that flow. |
+
+Each peer chooses its own TCP congestion controller. `tcp-congestion-control` leaves UDP unchanged
+and works independently of `misc.try-enabling-bbr`, which configures the Linux kernel.
 
 Every optional number is validated rather than defaulted on error. A wrong type, a fractional value, and an
 out-of-range value all fail configuration with the field named; only an *absent* field takes the default.

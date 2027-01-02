@@ -43,6 +43,7 @@ typedef struct lifecycle_node_fixture_snapshot_s
     size_t                      tunnel_state_offset;
     size_t                      line_state_offset;
     size_t                      worker_size, worker_wid_offset;
+    size_t                      tcp_pcb_size, tcp_snd_buf_offset;
     unsigned int                normal_inits, normal_finishes, normal_cleanups, abort_cleanups;
     unsigned int                stream_payloads, packet_payloads;
     unsigned int                producer_wakes;

@@ -101,6 +101,7 @@ including one trailing `=`.
 | `auth-client-node-name` | Connection | Required name of the `AuthenticationClient` node. Omit in packet mode. |
 | `max-unauthenticated-ingress` | Both | Maximum live UDP endpoints awaiting peer authentication. Range 1–2147483647, default 1024. |
 | `max-pending-rekey-bytes` | Both | Total allocated bytes the server can retain for packets awaiting new keys. Range 0–4294967295, default 4194304 (4 MiB). Set to 0 to disable retention. |
+| `tcp-congestion-control` | Connection | Selects congestion control for inner TCP replies from the embedded `PacketsToConnection` to the client. Specify at most once as `"classic"`, `"bbr"` (BBRv1) or `"bbr3"` (BBRv3, default). The outer UDP carrier is unaffected. Packet mode rejects this setting. |
 | `udp-idle-timeout-ms` | Connection | Idle timeout for an inner UDP association. Range 1–4294967295 ms, default 300000 ms. |
 | `mtu` | Both | Inner IP size in bytes up to which WireGuard may add padding. Integer from 68 to 65535. Defaults to the smaller of core `misc.mtu` and 1420. |
 | `max-pending-bytes` | Connection | See the [PacketsToConnection settings](https://radkesvat.github.io/WaterWall-Docs/docs/noderefs/PacketsToConnection). |

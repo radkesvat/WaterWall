@@ -360,6 +360,11 @@ extern "C"
 #define LWIP_TCP_SACK_IN           1
 #define LWIP_TCP_RACK              1
 
+    /* Select the local sender per bridge. Both models share one PCB layout. */
+#define LWIP_TCP_BBR               1
+#define LWIP_TCP_BBR3              1
+#define TCP_DEFAULT_CC             TCP_CC_BBR3
+
     /* Per-connection send capacity; payload storage still comes from the bounded
        process-wide pools in lwippools.h and can apply backpressure earlier. */
 #define TCP_SND_BUF          (2 * 1024 * 1024)

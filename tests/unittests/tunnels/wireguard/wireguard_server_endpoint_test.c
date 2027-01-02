@@ -253,6 +253,9 @@ static void testStaticPeerConfiguration(void)
     }
     wireguardserverTunnelDestroy(server, wwLifecycleStartupRollback());
     /* Vary one field of the accepted input. A generic startup error cannot identify which setting failed. */
+    cJSON_AddStringToObject(settings, "tcp-congestion-control", "classic");
+    twfRequire(wireguardserverTunnelCreate(&node) == NULL, "packet-mode server accepted a TCP controller");
+    cJSON_DeleteItemFromObjectCaseSensitive(settings, "tcp-congestion-control");
     cJSON_DeleteItemFromObjectCaseSensitive(settings, "mode");
     twfRequire(wireguardserverTunnelCreate(&node) == NULL, "server accepted a missing mode");
     cJSON_AddStringToObject(settings, "mode", "unknown");

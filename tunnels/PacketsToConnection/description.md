@@ -102,6 +102,10 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 
 `PacketsToConnection` currently supports:
 
+- `tcp-congestion-control` selects the local congestion controller for TCP replies to the packet peer (downloads).
+  Omit it for `"bbr3"` or specify it once using the exact string `"classic"`, `"bbr"` (BBRv1) or `"bbr3"` (BBRv3).
+  The peer needs no configuration change. This option leaves UDP unchanged and works independently of
+  `misc.try-enabling-bbr`, which configures the Linux kernel.
 - `udp-idle-timeout-ms` `(int, default: 300000)`
   Controls how long an idle UDP flow line is kept alive before the tunnel closes it.
 - `max-pending-bytes` `(int, default: 2097152)`

@@ -84,6 +84,11 @@ static bool configureConnectionMode(server_t *state, node_t *node)
 
 static bool configurePacketMode(server_t *state, const cJSON *settings)
 {
+    if (cJSON_GetObjectItemCaseSensitive(settings, "tcp-congestion-control") != NULL)
+    {
+        LOGF("WireGuardServer: tcp-congestion-control requires connection mode");
+        return false;
+    }
     const cJSON *peers = cJSON_GetObjectItemCaseSensitive(settings, "peers");
     if (cJSON_GetObjectItemCaseSensitive(settings, "auth-client-node-name") != NULL || ! cJSON_IsArray(peers) ||
         cJSON_GetArraySize(peers) < 1)

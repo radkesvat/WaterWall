@@ -22,6 +22,12 @@ static bool ptcLoadSettings(ptc_tstate_t *ts, const cJSON *settings)
     }
     ts->mtu = (uint16_t) mtu;
 
+    if (! wwLwipBridgeReadCongestionControl(settings, &ts->tcp_congestion_control))
+    {
+        LOGF("PacketsToConnection: tcp-congestion-control must be specified at most once as classic, bbr or bbr3");
+        return false;
+    }
+
     /*
      * Present but invalid is an error, not a default. getIntFromJsonObjectOrDefault()
      * cannot separate the two, so `"udp-idle-timeout-ms": "60000"` silently

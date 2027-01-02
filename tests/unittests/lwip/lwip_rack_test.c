@@ -10,7 +10,8 @@
  *         probe timing, fresh RTT gating, and congestion response to a probe that repairs a loss;
  *         delayed first ACKs, RTT updates during reordering, and clock wrap and idle boundaries;
  *         RTO fallback, rejected ACKs, invalid SACK, and the classic non-SACK fast retransmit path.
- * Limits: single connection, no throughput or pacing claims.
+ *         An owner wake retries refused paced output through the final FIN under BBRv1 and BBRv3.
+ * Limits: single connection, no throughput or real-time scheduling claims.
  * CTest: waterwall.lwip_rack_unit (Debug and Release).
  */
 #include "fixtures/lwip/lwip_engine_test_runtime.h"
@@ -214,7 +215,7 @@ static void ack(fixture_t *f, uint32_t ackno, uint32_t tsecr, const uint32_t *sa
     injectFull(f, TCP_ACK, ackno, tsecr, sack, count, false, (f->pcb->flags & TF_TIMESTAMP) != 0, 0);
 }
 
-static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt)
+static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt, uint8_t algorithm)
 {
     fixture_t *f = &fixture;
     memset(f, 0, sizeof(*f));
@@ -234,6 +235,7 @@ static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt
     netif_set_link_up(&f->netif);
     struct tcp_pcb *pcb = tcp_new();
     CHECK(pcb != NULL && tcp_bind_netif_checked(pcb, &f->netif) == ERR_OK);
+    CHECK(tcp_set_congestion_control(pcb, algorithm) == ERR_OK);
     CHECK(tcp_bind(pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     struct tcp_pcb *listener = tcp_listen(pcb);
     CHECK(listener != NULL);
@@ -258,7 +260,8 @@ static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt
 
 static fixture_t *start(bool sack)
 {
-    return startWithOptions(sack, true, rtt_ms);
+    /* These loss cases check classic PRR credit and unpaced bursts. */
+    return startWithOptions(sack, true, rtt_ms, TCP_CC_CLASSIC);
 }
 
 static void stop(fixture_t *f)
@@ -655,7 +658,7 @@ static void spuriousRecoveryIsUndone(void)
 
 static void timestampUndoWidensShortReorderingWindow(void)
 {
-    fixture_t     *f    = startWithOptions(true, true, 2);
+    fixture_t     *f    = startWithOptions(true, true, 2, TCP_CC_CLASSIC);
     const uint32_t base = sendBurst(f);
     setClock(1002);
     ack(f, segStart(f, base, 1), 1000, NULL, 0);
@@ -704,9 +707,9 @@ static void recordNextWake(ww_lwip_engine_t *engine, void *argument)
 
 /* Use the worker's wake callback and timeout entry point. Calling tcp_fasttmr()
  * directly would hide a probe delayed until the 250 ms TCP maintenance tick. */
-static void engineWakesForTailProbe(void)
+static void engineWakesForTailProbe(uint8_t algorithm)
 {
-    fixture_t     *f     = startWithOptions(true, true, 10);
+    fixture_t     *f     = startWithOptions(true, true, 10, algorithm);
     const uint32_t base  = sendSegments(f, 2);
     uint32_t       delay = 0;
     setClock(1010);
@@ -724,6 +727,47 @@ static void engineWakesForTailProbe(void)
     CHECK(delay > 1);
     wwLwipEngineSetWake(f->engine, NULL, NULL);
     CHECK(wwLwipEngineEnter(f->engine, &f->previous));
+    stop(f);
+}
+
+static void engineWakesForPacedFin(uint8_t algorithm)
+{
+    const uint32_t     path_rtt = 20;
+    fixture_t         *f        = startWithOptions(true, true, path_rtt, algorithm);
+    struct tcp_cc_info info;
+    CHECK(tcp_get_congestion_info(f->pcb, &info) == ERR_OK && info.algorithm == algorithm);
+
+    /* Spend the initial burst, then queue one more segment and FIN at the same tick. */
+    const unsigned burst = info.send_quantum / tcp_mss(f->pcb);
+    CHECK(burst > 0);
+    const uint32_t       base          = sendSegments(f, burst);
+    const uint32_t       tail          = segStart(f, base, burst);
+    static const uint8_t data[TCP_MSS] = {0};
+    CHECK(tcp_write(f->pcb, data, (u16_t) f->seglen, TCP_WRITE_FLAG_COPY) == ERR_OK);
+    CHECK(tcp_shutdown(f->pcb, 0, 1) == ERR_OK && f->outputs == burst);
+
+    /* No intervening ACK or write can drive the paced send or its local retry. */
+    uint32_t delay = 0;
+    wwLwipEngineSetWake(f->engine, recordNextWake, &delay);
+    wwLwipEngineLeave(f->engine, f->previous);
+    CHECK(delay > 0 && delay < path_rtt);
+    const uint32_t due    = 1000 + delay;
+    delay                 = 0;
+    f->refuse_next_output = true;
+    setClock(due);
+    wwLwipEngineCheckTimeouts(f->engine);
+    CHECK(f->refused_seq == tail && f->outputs == burst && delay == 1);
+    setClock(due + 1);
+    wwLwipEngineCheckTimeouts(f->engine);
+    CHECK(f->outputs == burst + 1 && f->sent[burst].seq == tail);
+    CHECK(f->sent[burst].len == f->seglen && (f->sent[burst].flags & TCP_FIN));
+
+    wwLwipEngineSetWake(f->engine, NULL, NULL);
+    CHECK(wwLwipEngineEnter(f->engine, &f->previous));
+    setClock(due + 1 + path_rtt);
+    ack(f, tail + f->seglen + 1, f->sent[burst].tsval, NULL, 0);
+    CHECK(f->pcb->state == FIN_WAIT_2 && tcp_get_congestion_info(f->pcb, &info) == ERR_OK);
+    CHECK(info.delivered == (burst + 1) * f->seglen && info.in_flight == 0);
     stop(f);
 }
 
@@ -864,7 +908,7 @@ static void newDataRestartsProbeDeadline(void)
 
 static void probeNeedsFreshRttSample(bool timestamps)
 {
-    fixture_t     *f         = startWithOptions(true, timestamps, rtt_ms);
+    fixture_t     *f         = startWithOptions(true, timestamps, rtt_ms, TCP_CC_CLASSIC);
     const uint32_t base      = sendSegments(f, 2);
     const uint32_t probe_ts  = probeSingleTail(f, base);
     const uint32_t probe_end = segStart(f, base, 2);
@@ -1096,8 +1140,14 @@ int main(void)
     timestampUndoWidensShortReorderingWindow();
     testCaseSet("reneging resends the head");
     renegingResendsTheHead();
-    testCaseSet("the worker wakes for a 20 ms tail probe between maintenance ticks");
-    engineWakesForTailProbe();
+    testCaseSet("the worker wakes for a 20 ms tail probe with classic TCP");
+    engineWakesForTailProbe(TCP_CC_CLASSIC);
+    testCaseSet("the worker wakes for a 20 ms tail probe with BBRv3");
+    engineWakesForTailProbe(TCP_CC_BBR3);
+    testCaseSet("the worker retries refused paced data and FIN with BBRv1");
+    engineWakesForPacedFin(TCP_CC_BBR);
+    testCaseSet("the worker retries refused paced data and FIN with BBRv3");
+    engineWakesForPacedFin(TCP_CC_BBR3);
     testCaseSet("a tail loss probe after two smoothed RTTs, once");
     tailLossProbe();
     testCaseSet("an ACK past a repaired tail triggers one congestion response");

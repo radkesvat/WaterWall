@@ -354,6 +354,7 @@ typedef struct ctp_tstate_s
     ip4_addr_t        source_ip;
     uint32_t          mtu;
     uint32_t          connect_timeout_ms;
+    uint8_t           tcp_congestion_control;
     uint32_t          max_pending_bytes;
     uint32_t          pending_delivery_headroom;
 

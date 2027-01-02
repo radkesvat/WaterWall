@@ -1218,7 +1218,7 @@ set(LIBS ${LIBS} libuuid)
 ################################################################################
 # SYNapse supplies raw stacks, ACK batching and loss recovery. Keep the package
 # name for lwip_SOURCE_DIR and the existing stack targets.
-set(WW_LWIP_REVISION 1010bca8e3fbc6d62cceead810104a9891d59905)
+set(WW_LWIP_REVISION 3a2a5f417a13ee539e47e4ae2557cbffea9cb183)
 CPMAddPackage(
     NAME lwip
     GIT_REPOSITORY https://github.com/radkesvat/SYNapse.git
@@ -1715,6 +1715,13 @@ if(TARGET sodium)
 endif()
 # set_target_properties(ww_lwip PROPERTIES UNITY_BUILD_BATCH_SIZE 16)
 set_target_properties(ww PROPERTIES UNITY_BUILD_BATCH_SIZE 500)
+
+# Linux inet_diag.h declares union tcp_cc_info. Keep it separate from
+# SYNapse's struct tcp_cc_info in the shared node headers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_source_files_properties(base/tcp_socket_diag.c PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
 
 set_source_files_properties(
     devices/device_packet_checksum.c

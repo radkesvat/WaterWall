@@ -189,6 +189,7 @@ typedef struct ptc_tstate_s
     void                       *source_epoch_context;
     ptc_source_epoch_fn         source_epoch;
     uint16_t                    mtu; // Immutable configured packet budget.
+    uint8_t                     tcp_congestion_control;
     packet_affinity_t          *input_affinity;
     interface_route_context_t **routes_v4;
     uint32_t                    route_worker_count;

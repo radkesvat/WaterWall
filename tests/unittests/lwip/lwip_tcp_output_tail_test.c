@@ -266,7 +266,9 @@ static void retransmitAndFailure(void)
 {
     fixture_t f;
     start(&f);
-    flow_t        *flow  = &f.flow[0];
+    flow_t *flow = &f.flow[0];
+    /* Rebuild the whole tail in one output call. BBRv3 limits timeout recovery to one MSS initially. */
+    CHECK(tcp_set_congestion_control(flow->pcb, TCP_CC_CLASSIC) == ERR_OK);
     const uint32_t first = writeSegments(flow, 4);
     CHECK(tcp_output(flow->pcb) == ERR_OK && requireTail(flow) == 4);
     struct tcp_seg *tail = flow->pcb->ww_unacked_tail;

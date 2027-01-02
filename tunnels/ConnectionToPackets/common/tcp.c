@@ -126,6 +126,13 @@ bool ctpTcpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
         goto done;
     }
 
+    const err_t cc_error = tcp_set_congestion_control(pcb, ts->tcp_congestion_control);
+    if (cc_error != ERR_OK)
+    {
+        LOGE("ConnectionToPackets: could not select TCP congestion control (lwip_error=%d)", (int) cc_error);
+        goto done;
+    }
+
     ip_addr_t local_ip;
     ipAddrCopyFromIp4(local_ip, ts->source_ip);
 

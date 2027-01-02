@@ -3,6 +3,7 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
+ * The two listeners on each worker pass independent TCP sender choices to their children.
  * Checksum cases: complete shifted TCP/UDP requests cross PTC's alignment replacement;
  * the ordinary variant requires repaired bytes for stack acceptance, while trusted receive
  * exercises the same explicit requests alongside existing unrequested partial input.
@@ -724,6 +725,16 @@ static void setup(void *worker_ptr, void *a, void *b, void *c)
         inject(&fixtures[i], line, packet(line, 17, fake_address, 0, 0, "world", 5));
         interface_route_context_t *route = ((ptc_tstate_t *) tunnelGetState(fixtures[i].ptc))->routes_v4[wid];
         CHECK(route && route->packet_wid == wid && route->engine == wwLwipRuntimeGet(wid));
+        /* The peer only answers after setup returns. Check inheritance before the accept callback. */
+        const uint8_t     expected = i == 0 ? TCP_CC_BBR3 : TCP_CC_BBR;
+        ww_lwip_engine_t *previous;
+        CHECK(wwLwipEngineEnter(route->engine, &previous));
+        CHECK(tcp_get_congestion_control(route->tcp_pcb) == expected);
+        const struct tcp_pcb *child = tcp_active_pcbs;
+        while (child != NULL && child->listener != (struct tcp_pcb_listen *) route->tcp_pcb)
+            child = child->next;
+        CHECK(child != NULL && child->state == SYN_RCVD && tcp_get_congestion_control(child) == expected);
+        wwLwipEngineLeave(route->engine, previous);
         const bool trusted         = packettunnelTrustedChecksumsActive(fixtures[i].ptc);
         const bool trusted_receive = packettunnelTrustedReceiveChecksumsActive(fixtures[i].ptc);
         CHECK((route->netif.ww_partial_transport_checksum != 0) == trusted);
@@ -756,7 +767,9 @@ int main(void)
         fixture_t *f                = &fixtures[i];
         nodes[i].type               = (char *) "PacketsToConnection";
         nodes[i].node_settings_json = cJSON_Parse("{\"fake-dns\":{\"cache-size\":2,\"ttl\":0}}");
-        f->ptc                      = ptcTunnelCreate(&nodes[i]);
+        if (i == 1)
+            CHECK(cJSON_AddStringToObject(nodes[i].node_settings_json, "tcp-congestion-control", "bbr") != NULL);
+        f->ptc = ptcTunnelCreate(&nodes[i]);
         CHECK(f->ptc);
         CHECK(! ptcTunnelAccepting(f->ptc));
         CHECK(((ptc_tstate_t *) tunnelGetState(f->ptc))->pending_delivery_headroom == 4U * 1024U * 1024U);

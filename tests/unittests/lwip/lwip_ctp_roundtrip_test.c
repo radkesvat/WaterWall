@@ -6,6 +6,7 @@
  * Cases: chooseRemotePort
  * Checksum cases: mixed requested/unrequested return packets traverse CTP's forced byte-message queue;
  * corrupted requested IPv4/transport checksums must be repaired for the existing TCP/UDP echo assertions.
+ * Each TCP active open selects classic and exchanges data with a default BBRv3 PTC peer.
  * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
@@ -360,6 +361,13 @@ static void openClients(wid_t wid)
         CHECK(lineCanStartWork(l, source));
         ctp_lstate_t *ls = lineGetState(l, ctp);
         CHECK(ls->flow_registered && ls->engine == wwLwipRuntimeGet(wid));
+        if (proto == 0)
+        {
+            ww_lwip_engine_t *previous;
+            CHECK(wwLwipEngineEnter(ls->engine, &previous));
+            CHECK(ls->tcp_pcb != NULL && tcp_get_congestion_control(ls->tcp_pcb) == TCP_CC_CLASSIC);
+            wwLwipEngineLeave(ls->engine, previous);
+        }
         local_ports[wid][proto] = ls->flow_key.local_port;
         if (wid == 0)
             CHECK(ls->flow_key.local_port == expected_local[proto]);
@@ -425,6 +433,7 @@ int main(void)
     static char ctp_name[] = "ctp", ptc_name[] = "ptc", ctp_type[] = "ConnectionToPackets";
     ctp_node = (node_t) {
         .name = ctp_name, .type = ctp_type, .node_settings_json = cJSON_Parse("{\"source-ipv4\":\"10.90.0.1\"}")};
+    CHECK(cJSON_AddStringToObject(ctp_node.node_settings_json, "tcp-congestion-control", "classic") != NULL);
     ctp = ctpTunnelCreate(&ctp_node);
     CHECK(ctp);
     CHECK(((ctp_tstate_t *) tunnelGetState(ctp))->pending_delivery_headroom == 4U * 1024U * 1024U);

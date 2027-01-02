@@ -1,7 +1,7 @@
 /*
  * Covers: connectiontopackets netif contract; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Cases: settings/prepare destination selection; production MTU; fragment output refusal
+ * Cases: TCP controller and destination selection; production MTU; fragment output refusal
  * CTest: waterwall.connectiontopackets_netif_contract_unit
  */
 #include "wwapi.h"
@@ -50,9 +50,10 @@ static void testProductionSettingsReachProductionNetif(void)
 {
     static const char *settings_json[] = {
         "{\"source-ipv4\":\"10.90.0.1\"}",
-        "{\"source-ipv4\":\"10.90.0.1\",\"mtu\":1280}",
+        "{\"source-ipv4\":\"10.90.0.1\",\"mtu\":1280,\"tcp-congestion-control\":\"classic\"}",
     };
     static const uint32_t expected_mtu[] = {1420, 1280};
+    static const uint8_t  expected_cc[]  = {TCP_CC_BBR3, TCP_CC_CLASSIC};
 
     const uint16_t saved_default = CORE_DEFAULT_MTU;
     tunnel_t      *instances[2];
@@ -70,6 +71,7 @@ static void testProductionSettingsReachProductionNetif(void)
         cJSON *settings = cJSON_Parse(settings_json[i]);
         require(settings != NULL, "failed to parse settings");
         require(ctpLoadSettings(ts, settings), "production settings loading failed");
+        require(ts->tcp_congestion_control == expected_cc[i], "wrong default or explicit TCP controller");
 
         ts->netifs_count = 1;
         ts->netifs       = memoryAllocateZero(sizeof(*ts->netifs));
@@ -291,7 +293,7 @@ static void testPinnedDestinationPreparation(void)
             }
 }
 
-static void testInvalidDestinationSettings(void)
+static void testInvalidSettings(void)
 {
     static const char *invalid[] = {
         "{\"target-address\":null}",
@@ -304,10 +306,18 @@ static void testInvalidDestinationSettings(void)
         "{\"port\":65536}",
         "{\"port\":1.5}",
         "{\"port\":\"443\"}",
+        "{\"tcp-congestion-control\":null}",
+        "{\"tcp-congestion-control\":true}",
+        "{\"tcp-congestion-control\":\"\"}",
+        "{\"tcp-congestion-control\":\"BBR\"}",
+        "{\"tcp-congestion-control\":\"bbr2\"}",
+        "{\"tcp-congestion-control\":\"classic\\u0000suffix\"}",
+        "{\"tcp-congestion-control\\u0000suffix\":\"classic\"}",
+        "{\"tcp-congestion-control\":\"classic\",\"tcp-congestion-control\":\"bbr3\"}",
     };
-    testCaseSet("invalid destination settings");
     for (size_t i = 0; i <= ARRAY_SIZE(invalid); ++i)
     {
+        testCaseSet(i < ARRAY_SIZE(invalid) ? invalid[i] : "oversized target address");
         cJSON *settings = i < ARRAY_SIZE(invalid) ? cJSON_Parse(invalid[i]) : cJSON_CreateObject();
         require(settings != NULL, "failed to create invalid settings fixture");
         if (i == ARRAY_SIZE(invalid))
@@ -320,7 +330,7 @@ static void testInvalidDestinationSettings(void)
         cJSON_AddStringToObject(settings, "source-ipv4", "10.90.0.1");
         cJSON_AddNumberToObject(settings, "mtu", 1500);
         ctp_tstate_t state = {0};
-        require(! ctpLoadSettings(&state, settings), "invalid destination setting was accepted");
+        require(! ctpLoadSettings(&state, settings), "invalid bridge setting was accepted");
         addresscontextReset(&state.target_addr);
         cJSON_Delete(settings);
     }
@@ -380,7 +390,7 @@ int main(void)
     lwipTestEngineBegin(1);
     testConfiguredDestinationPreparation();
     testPinnedDestinationPreparation();
-    testInvalidDestinationSettings();
+    testInvalidSettings();
     testCaseSet("production netif contract");
     testProductionSettingsReachProductionNetif();
     testFragmentOutputFailureStopsAndPropagates();

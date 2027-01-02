@@ -4,7 +4,8 @@
  * handshakes, and a recording netif. No sockets, worker loops or wall-clock timers are used.
  * Checks: 2 MiB COPY queue across 16-bit writes, refusal at capacity, byte-exact output,
  * cumulative ACK credit across 16-bit callbacks, 4 MiB receive exhaustion/reopening, and
- * the unscaled peer's 65535-byte fallback. Resource accounting is empty after each case.
+ * the unscaled peer's 65535-byte fallback. Simultaneous pacing retries span two owner turns.
+ * Resource accounting is empty after each case.
  * Limits: this proves stack capacity and protocol behavior, not application throughput.
  * CTest: waterwall.lwip_tcp_capacity_unit (Debug and Release).
  */
@@ -24,7 +25,7 @@ typedef struct
     uint16_t          last_window;
     uint8_t           offered_scale;
     unsigned          sent_callbacks;
-    bool              recovery_test, recovery_output, callback_refused_data;
+    bool              recovery_test, recovery_output, callback_refused_data, refuse_output;
 } fixture_t;
 
 static uint8_t valueAt(uint32_t offset)
@@ -96,6 +97,11 @@ static err_t output(struct netif *netif, struct pbuf *packet, const ip4_addr_t *
     }
     if (payload != 0)
     {
+        if (f->refuse_output)
+        {
+            f->refuse_output = false;
+            return ERR_MEM;
+        }
         CHECK(payload <= TCP_MSS && get32(bytes + 24) == f->output_next);
         for (unsigned i = 0; i < payload; ++i)
             CHECK(bytes[header + i] == valueAt(f->sent + i));
@@ -218,14 +224,9 @@ static void inject(fixture_t *f, uint8_t flags, uint16_t payload, bool scale)
     CHECK(wwLwipEngineInput(f->engine, packet, &f->netif) == ERR_OK);
 }
 
-static void start(fixture_t *f, bool scale)
+static void attachPeer(fixture_t *f, bool scale, uint16_t port)
 {
-    memset(f, 0, sizeof(*f));
-    owner            = 0;
-    owner_loop       = (struct wloop_s *) &f->netif;
     f->offered_scale = UINT8_MAX;
-    f->engine        = wwLwipEngineCreate(0, (struct wloop_s *) owner_loop);
-    CHECK(f->engine != NULL && wwLwipEngineEnter(f->engine, &f->previous));
     ip4_addr_t address, mask, gateway;
     IP4_ADDR(&address, 10, 0, 0, 1);
     IP4_ADDR(&mask, 255, 255, 255, 0);
@@ -235,7 +236,7 @@ static void start(fixture_t *f, bool scale)
     netif_set_link_up(&f->netif);
     f->pcb = tcp_new();
     CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
-    CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, 1234) == ERR_OK);
+    CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, port) == ERR_OK);
     tcp_arg(f->pcb, f);
     tcp_recv(f->pcb, receive);
     tcp_sent(f->pcb, sent);
@@ -249,6 +250,16 @@ static void start(fixture_t *f, bool scale)
     CHECK(f->pcb->state == ESTABLISHED && f->last_ack == f->peer_next);
     CHECK(f->pcb->rcv_wnd == (scale ? 4U * 1024U * 1024U : UINT16_MAX));
     CHECK(f->last_window == (scale ? 32768 : UINT16_MAX));
+}
+
+static void start(fixture_t *f, bool scale)
+{
+    memset(f, 0, sizeof(*f));
+    owner      = 0;
+    owner_loop = (struct wloop_s *) &f->netif;
+    f->engine  = wwLwipEngineCreate(0, (struct wloop_s *) owner_loop);
+    CHECK(f->engine != NULL && wwLwipEngineEnter(f->engine, &f->previous));
+    attachPeer(f, scale, 1234);
 }
 
 static void stop(fixture_t *f)
@@ -265,6 +276,8 @@ static void sendCapacity(void)
     testCaseSet("production send capacity and ACK credit");
     fixture_t f;
     start(&f, true);
+    /* Exercise a cumulative ACK wider than 16 bits without advancing the pacing clock. */
+    CHECK(tcp_set_congestion_control(f.pcb, TCP_CC_CLASSIC) == ERR_OK);
     const uint32_t capacity = 2U * 1024U * 1024U;
     CHECK(f.pcb->snd_buf == capacity && tcp_sndbuf(f.pcb) == UINT16_MAX);
     uint8_t bytes[UINT16_MAX];
@@ -335,6 +348,56 @@ static void receiveCapacity(bool scale)
     stop(&f);
 }
 
+/* Keep one sender pending after the first poll, even on small-capacity builds. */
+enum
+{
+    kPacedFlows = MEMP_NUM_SYS_TIMEOUT + 1
+};
+
+static void simultaneousRetries(void)
+{
+    testCaseSet("paced retries beyond one owner poll budget resume without new input");
+    fixture_t flows[kPacedFlows] = {0};
+    start(&flows[0], true);
+    ww_lwip_engine_t *engine = flows[0].engine;
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(flows); ++i)
+    {
+        fixture_t *f = &flows[i];
+        if (i != 0)
+        {
+            f->engine = engine;
+            attachPeer(f, true, (uint16_t) (1234 + i));
+        }
+        CHECK(tcp_get_congestion_control(f->pcb) == TCP_CC_BBR3);
+        if (i % 2)
+            CHECK(tcp_set_congestion_control(f->pcb, TCP_CC_BBR) == ERR_OK);
+        const uint8_t byte = valueAt(0);
+        CHECK(tcp_write(f->pcb, &byte, 1, TCP_WRITE_FLAG_COPY) == ERR_OK);
+        f->refuse_output = true;
+        CHECK(tcp_output(f->pcb) == ERR_MEM && ! f->refuse_output);
+    }
+    wwLwipEngineLeave(engine, flows[0].previous);
+    CHECK(wwLwipEngineNextTimeout(engine) == 1);
+    atomic_fetch_add(&clock_ms, 1);
+    wwLwipEngineCheckTimeouts(engine);
+    unsigned sent_bytes = 0;
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(flows); ++i)
+        sent_bytes += flows[i].sent;
+    CHECK(sent_bytes == MEMP_NUM_SYS_TIMEOUT && wwLwipEngineNextTimeout(engine) == 0);
+    wwLwipEngineCheckTimeouts(engine);
+    CHECK(wwLwipEngineNextTimeout(engine) != 0);
+    CHECK(wwLwipEngineEnter(engine, &flows[0].previous));
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(flows); ++i)
+    {
+        CHECK(flows[i].sent == 1);
+        inject(&flows[i], TCP_ACK, 0, false);
+        CHECK(flows[i].acknowledged == 1);
+        if (i != 0)
+            tcp_abort(flows[i].pcb);
+    }
+    stop(&flows[0]);
+}
+
 static void recoveryCapacity(void)
 {
     testCaseSet("real TCP ACK recovery at ordinary memory admission limit");
@@ -392,10 +455,20 @@ static void recoveryCapacity(void)
 
 int main(void)
 {
+    const ww_lwip_capacity_config_t config = {
+        .memory_budget = WW_LWIP_DEFAULT_MEMORY_BUDGET,
+        .tcp_flows     = kPacedFlows,
+        .udp_flows     = WW_LWIP_DEFAULT_UDP_FLOWS,
+        .tcp_listeners = WW_LWIP_DEFAULT_TCP_LISTENERS,
+        .tcp_segments  = WW_LWIP_DEFAULT_TCP_SEGMENTS,
+        .rx_wrappers   = WW_LWIP_DEFAULT_RX_WRAPPERS,
+    };
+    wwLwipCapacityConfigure(&config);
     wwLwipEngineSharedInit();
     sendCapacity();
     receiveCapacity(true);
     receiveCapacity(false);
+    simultaneousRetries();
     wwLwipEngineSharedCleanup();
     recoveryCapacity();
     puts("production TCP send/receive capacity, scaling and ACK credit passed");

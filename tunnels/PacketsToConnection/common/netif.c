@@ -299,7 +299,11 @@ static err_t ptcCreateTcpListener(interface_route_context_t *route_ctx)
         return ERR_MEM;
     }
 
-    err = tcp_bind_netif_checked(original_pcb, &route_ctx->netif);
+    /* Each child inherits this listener's sender when its SYN arrives. */
+    const ptc_tstate_t *state = tunnelGetState(route_ctx->tunnel);
+    err                       = tcp_set_congestion_control(original_pcb, state->tcp_congestion_control);
+    if (err == ERR_OK)
+        err = tcp_bind_netif_checked(original_pcb, &route_ctx->netif);
     if (err != ERR_OK)
     {
         if (tcp_close(original_pcb) != ERR_OK)

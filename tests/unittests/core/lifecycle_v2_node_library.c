@@ -191,6 +191,8 @@ static tunnel_t *fixtureCreate(node_t *node)
     snapshot.tunnel_state_offset = offsetof(tunnel_t, state);
     snapshot.worker_size         = sizeof(worker_t);
     snapshot.worker_wid_offset   = offsetof(worker_t, wid);
+    snapshot.tcp_pcb_size        = sizeof(struct tcp_pcb);
+    snapshot.tcp_snd_buf_offset  = offsetof(struct tcp_pcb, snd_buf);
     const size_t allocation_size = snapshot.tunnel_state_offset + kCpuLineCacheSize;
 #ifdef OS_WIN
     tunnel_t *t = _aligned_malloc(allocation_size, kCpuLineCacheSize);

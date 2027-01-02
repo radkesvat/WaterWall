@@ -58,6 +58,7 @@
 
 #include "lwip/bridge_credit.h"
 #include "lwip/bridge_limits.h"
+#include "lwip/bridge_settings.h"
 #include "lwip/bridge_write.h"
 #include "lwip/capacity.h"
 #include "lwip/capacity_api.h"
