@@ -58,60 +58,15 @@ static void disturberScheduleForwardPayload(tunnel_t *t, line_t *l, sbuf_t *buf,
 
 bool disturberIsWorkerPacketLine(tunnel_t *t, line_t *l)
 {
-    tunnel_chain_t *chain = tunnelGetChain(t);
-    if (chain == NULL || ! chain->finalized)
+    // A normal companion can share the worker and chain with the packet line.
+    const wid_t   wid         = getCurrentWorkerWID();
+    const line_t *packet_line = tunnelchainCheckedPacketLine(tunnelGetChain(t), wid, kPacketLineOptional);
+    if (UNLIKELY(l == NULL || lineGetWID(l) != wid || (l->is_packet_line && l != packet_line)))
     {
-        return tunnelchainIsWorkerPacketLine(chain, l);
-    }
-
-    if (UNLIKELY(chain->packet_lines == NULL))
-    {
-        LOGF("Disturber: finalized chain is missing its packet-line slots during runtime classification");
+        LOGF("Disturber: unexpected line on worker %d", workerWIDForLog(wid));
         abortProgramNow(1);
     }
-
-    /* Finalization publishes exactly one owner-matched packet line in every
-     * worker slot if and only if the chain contains a packet node. Validate the
-     * complete geometry before deciding that a callback line is merely normal:
-     * a missing or mis-owned slot must not make a real packet line fall through
-     * to normal-line teardown. */
-    for (wid_t wid = 0; wid < chain->workers_count; ++wid)
-    {
-        line_t *packet_line = tunnelchainGetWorkerPacketLine(chain, wid);
-        if (UNLIKELY(chain->contains_packet_node != (packet_line != NULL)))
-        {
-            LOGF("Disturber: finalized packet-line topology disagrees with worker slot %d during runtime "
-                 "classification",
-                 workerWIDForLog(wid));
-            abortProgramNow(1);
-        }
-
-        if (packet_line != NULL &&
-            UNLIKELY(lineGetWID(packet_line) != wid || ! tunnelchainIsWorkerPacketLine(chain, packet_line)))
-        {
-            LOGF("Disturber: finalized chain has a non-owner packet line in worker slot %d during runtime "
-                 "classification",
-                 workerWIDForLog(wid));
-            abortProgramNow(1);
-        }
-    }
-
-    return tunnelchainIsWorkerPacketLine(chain, l);
-}
-
-void disturberPacketLineFinish(tunnel_t *t, line_t *l)
-{
-    tunnel_chain_t *chain = tunnelGetChain(t);
-    if (UNLIKELY(chain == NULL || ! chain->finalized || ! chain->contains_packet_node || l == NULL ||
-                 ! disturberIsWorkerPacketLine(t, l) || ! lineIsOnCurrentWorker(l)))
-    {
-        LOGF("Disturber: packet Finish ran outside the exact owner packet line");
-        abortProgramNow(1);
-    }
-
-    /* The worker line survives. Close both publication gates before
-     * forwarding so no held or delayed data can follow or reflect Finish. */
-    disturberLinestateDestroy(t, l);
+    return l == packet_line;
 }
 
 void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_payload_direction_e direction)

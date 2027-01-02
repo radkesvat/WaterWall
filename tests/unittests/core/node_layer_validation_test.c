@@ -1739,6 +1739,7 @@ typedef struct test_packet_lstate_s
 
 static void fakePacketMiddleInitU(tunnel_t *t, line_t *l)
 {
+    require(atomicLoadU32Relaxed(&l->allocation_refs) == 1, "manager retained the packet line during Init");
     test_packet_lstate_t *ls = lineGetState(l, t);
     ls->magic                = 0xCAFEBABE;
     ls->init_count++;

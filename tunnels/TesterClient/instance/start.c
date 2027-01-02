@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 #ifdef WW_TESTERCLIENT_START_TEST_SEAM
 void testerclientStartWorkerTestInvoke(worker_t *worker, tunnel_t *t);
 #endif
@@ -64,11 +62,7 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
         ls->request_send_scheduled = true;
     }
 
-    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t))
-    {
-        LOGF("TesterClient: packet line died during packet-mode init");
-        abortProgramNow(1);
-    }
+    tunnelNextUpstreamInit(t, l);
     if (ls->terminal_failure)
         return;
     if (ts->packet_start_immediately)

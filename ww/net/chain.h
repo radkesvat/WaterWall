@@ -142,6 +142,10 @@ bool tunnelchainFinalize(tunnel_chain_t *tc);
 /**
  * @brief Destroy a chain and release all worker line resources.
  *
+ * Only this operation can end a worker packet line. Stop producers and
+ * settle all worker operations, notifications and references first.
+ * A finalized chain owns its packet lines even if Init never ran.
+ *
  * @param tc Chain instance.
  */
 void tunnelchainDestroy(tunnel_chain_t *tc);
@@ -182,16 +186,27 @@ static inline generic_pool_t *tunnelchainGetWorkerLinePool(tunnel_chain_t *tc, w
 }
 
 /**
- * @brief Return the packet helper line for a specific worker.
+ * @brief Read the published packet-line pointer without inspecting the line.
  *
- * @param tc Chain instance.
- * @param wid Worker id.
- * @return line_t* Packet helper line.
+ * @param tc Finalized chain.
+ * @param wid Valid worker index in this chain.
+ * @return The worker packet line, or NULL on a stream-only chain.
  */
 static inline line_t *tunnelchainGetWorkerPacketLine(tunnel_chain_t *tc, wid_t wid)
 {
     return tc->packet_lines[wid];
 }
+
+typedef enum packet_line_requirement_e
+{
+    kPacketLineOptional, // A stream-only chain has an empty slot.
+    kPacketLineRequired
+} packet_line_requirement_t;
+
+/* Lifecycle lookup with owner or exclusive access. Check the slot against
+ * the finalized chain's own geometry, even after the worker registry is gone.
+ * Only an optional lookup on a stream-only chain may return NULL. */
+line_t *tunnelchainCheckedPacketLine(const tunnel_chain_t *tc, wid_t wid, packet_line_requirement_t requirement);
 
 /**
  * @brief Check whether a line is one of this chain's persistent worker packet lines.

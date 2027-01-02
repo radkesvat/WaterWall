@@ -25,6 +25,7 @@
 #include "fixtures/worker_shutdown.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
+#include "wloop_internal.h"
 
 enum
 {
@@ -109,11 +110,19 @@ static void fixtureSetup(testerserver_fixture_t *fixture, bool packet_mode, bool
     tunnelNextUpstreamInit(fixture->prev, fixture->line);
 }
 
+static void drainPacketWorker(tunnel_t *tester)
+{
+    worker_t *worker = getCurrentWorker();
+    twfBeginWorkerQuiesce(worker);
+    twfDrainWorkerDispatch(worker);
+    tester->onWorkerStop(tester, worker->wid);
+}
+
 static void fixtureTeardown(testerserver_fixture_t *fixture)
 {
     tunnel_chain_t *chain = fixture->tester->chain;
     if (chain->contains_packet_node)
-        fixture->tester->onWorkerStop(fixture->tester, 0);
+        drainPacketWorker(fixture->tester);
     else
         twfReleaseObservedLine(fixture->line);
     twfChainDestroy(chain);
@@ -265,10 +274,7 @@ static void packetReplySetup(packet_reply_fixture_t *f, unsigned chunks, bool st
 
 static void packetReplyTeardown(packet_reply_fixture_t *f)
 {
-    workerMessagesCloseAdmission(&f->env.workers[0]);
-    twfBeginWorkerQuiesce(&f->env.workers[0]);
-    twfDrainWorkerDispatch(&f->env.workers[0]);
-    f->tester->onWorkerStop(f->tester, 0);
+    drainPacketWorker(f->tester);
     twfRequirePacketHold(f->line);
     twfRequireLineStateZeroed(f->line, f->tester, "packet replies survived worker Stop");
     twfRequireNoLeakedBuffers();
@@ -419,7 +425,11 @@ static input_result_t pauseOnFirstPacketReply(tunnel_t *prev, line_t *line, inpu
 {
     twfRecordPrevPayload(prev, line, inputTake(input));
     if (twfTrace(prev)->prev_payload == 1)
+    {
+        // Only the chain and the scheduled sender hold references during this inline reply.
+        twfRequireEqualU32(twfLineRefCount(line), 2, "unexpected reference count during the first packet reply");
         tunnelPacketNextUpstreamPause(prev, line);
+    }
     return kInputReady;
 }
 
@@ -711,7 +721,7 @@ static void casePacketFailureDuringResponse(void)
     twfRequire(ls->terminal_failure && ! ls->response_send_scheduled, "packet sender kept its task after failure");
     twfRequireEqualU32(bufferqueueGetEntryCount(&ls->response_queue), 1, "missing unsent reply at worker Stop");
     twfRequire(lineIsAlive(line) && trace.prev_finish == 0, "verdict closed the worker packet line");
-    testerserverTunnelOnWorkerStop(tester, 0);
+    drainPacketWorker(tester);
     twfRequireLineStateZeroed(line, tester, "worker Stop retained the failed response queue");
     twfRequireNoLeakedBuffers();
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
@@ -1304,11 +1314,19 @@ static void casePacketLineDeathAborts(void)
 // Packet-line state must be drained by the exact owning worker
 // ---------------------------------------------------------------------------
 
+static void armPacketResponseDelivery(void *userdata)
+{
+    tunnel_t *tester = userdata;
+    line_t   *line   = tunnelchainGetWorkerPacketLine(tester->chain, getCurrentWorkerWID());
+    twfRequire(tunnelNotifyDelivery(tester, line, false, false), "failed to arm response delivery");
+}
+
 static void casePacketWorkerStopSettlesOwnerState(void)
 {
     enum
     {
-        kWorkerCount = 2
+        kPendingWorkers = 2,
+        kWorkerCount    = kPendingWorkers + 1
     };
 
     twfSetCase("testerserver packet worker Stop settles worker-affine state");
@@ -1319,6 +1337,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
 
     tunnel_t *tester = tunnelCreate(NULL, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t));
     twfRequire(tester != NULL, "failed to create the packet worker-stop TesterServer fixture");
+    tester->onProtocolProgress = testerserverPacketSettled;
 
     tunnel_chain_t *chain        = twfChainCreateForWorkers((tunnel_t *[]) {tester}, 1, true, kWorkerCount);
     line_t        **packet_lines = chain->packet_lines;
@@ -1334,25 +1353,42 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         const wid_t            previous_wid = tosSetCurrentWorker(wid);
         testerserver_lstate_t *ls           = lineGetState(line, tester);
 
-        sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
-        sbufSetLength(retained, 1);
-        bufferqueuePushBack(&ls->response_queue, retained);
-        testerserverTunnelOnWorkerStop(tester, wid);
-
-        twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterServer state behind");
-        twfRequirePacketHold(line);
-
-        /* Terminal scalar progress must be cleared even after pending work has settled. */
-        ls->request_rx_index = 11;
-        ls->packet_paused    = true;
-        testerserverTunnelOnWorkerStop(tester, wid);
-        twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterServer scalars behind");
-
+        if (wid < kPendingWorkers)
+        {
+            sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+            sbufSetLength(retained, 1);
+            bufferqueuePushBack(&ls->response_queue, retained);
+            ls->response_send_scheduled = true;
+            // A control callback returns without serving the ready notification.
+            wloopInvokeControlCallback(env.loops[wid], armPacketResponseDelivery, tester);
+            twfRequire(tunnelNotifyPending(tester, line, false, kNotifyDelivery), "expected pending response delivery");
+        }
+        else
+        {
+            // Terminal scalar progress remains after all work has settled.
+            ls->request_rx_index = 11;
+            ls->packet_paused    = true;
+        }
+        twfBeginWorkerQuiesce(&env.workers[wid]);
+        twfRequire(! tunnelNotifyPending(tester, line, false, kNotifyDelivery) &&
+                       ls->response_send_scheduled == (wid < kPendingWorkers),
+                   "quiescence retained or ran the response notification");
         discard tosSetCurrentWorker(previous_wid);
     }
 
-    twfRequireEqualU32(
-        twfRecycleCount() - recycles_before, kWorkerCount, "packet worker Stop did not recycle every retained buffer");
+    for (wid_t wid = 0; wid < kWorkerCount; ++wid)
+    {
+        const wid_t previous_wid = tosSetCurrentWorker(wid);
+        twfDrainWorkerDispatch(&env.workers[wid]);
+        testerserverTunnelOnWorkerStop(tester, wid);
+        twfRequireLineStateZeroed(packet_lines[wid], tester, "packet worker Stop left TesterServer state behind");
+        twfRequirePacketHold(packet_lines[wid]);
+        discard tosSetCurrentWorker(previous_wid);
+    }
+
+    twfRequireEqualU32(twfRecycleCount() - recycles_before,
+                       kPendingWorkers,
+                       "packet worker Stop did not recycle every retained buffer");
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
 
@@ -1367,23 +1403,19 @@ static void residualPacketStateDestroyBody(void *argument)
     const bool terminal_scalars_only = (uintptr_t) argument != 0;
 
     tos_worker_env_t env;
-    tosWorkerEnvSetup(&env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
+    tosWorkerEnvSetup(&env, 2, kTestLargeBufferSize, kTestSmallBufferSize);
 
     tunnel_t *tester = tunnelCreate(NULL, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t));
     twfRequire(tester != NULL, "failed to create the residual TesterServer fixture");
 
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the residual TesterServer chain");
-    line_t *packet_lines[1]     = {twfLineCreate(tester->lstate_size)};
-    chain->workers_count        = 1;
-    chain->contains_packet_node = true;
-    chain->finalized            = true;
-    chain->packet_lines         = packet_lines;
-    tester->chain               = chain;
+    tunnel_chain_t        *chain = twfChainCreateForWorkers((tunnel_t *[]) {tester}, 1, true, env.count);
+    testerserver_tstate_t *ts    = tunnelGetState(tester);
+    ts->packet_mode              = true;
 
-    testerserver_tstate_t *ts = tunnelGetState(tester);
-    ts->packet_mode           = true;
-    testerserver_lstate_t *ls = lineGetState(packet_lines[0], tester);
+    // Leave only the second worker's slot dirty and check it from the coordinator.
+    const wid_t            previous = tosSetCurrentWorker(1);
+    line_t                *packet   = tunnelchainGetWorkerPacketLine(chain, 1);
+    testerserver_lstate_t *ls       = lineGetState(packet, tester);
     if (terminal_scalars_only)
     {
         ls->request_rx_index = 11;
@@ -1391,9 +1423,10 @@ static void residualPacketStateDestroyBody(void *argument)
     }
     else
     {
-        bufferqueuePushBack(&ls->response_queue, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+        bufferqueuePushBack(&ls->response_queue, bufferpoolGetSmallBuffer(lineGetBufferPool(packet)));
     }
 
+    discard tosSetCurrentWorker(previous);
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
 }
 
@@ -1430,26 +1463,22 @@ static void finalizedPacketGeometryAbortBody(void *argument)
 
     enum
     {
-        kWorkerCount = 2
+        kChainWorkers = 2
     };
 
     tos_worker_env_t env;
-    tosWorkerEnvSetup(&env, kWorkerCount, kTestLargeBufferSize, kTestSmallBufferSize);
+    // Keep an extra registered worker for the out-of-range slot case.
+    tosWorkerEnvSetup(&env, kChainWorkers + 1, kTestLargeBufferSize, kTestSmallBufferSize);
 
     tunnel_t *tester = tunnelCreate(NULL, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t));
     twfRequire(tester != NULL, "failed to create the finalized-geometry TesterServer fixture");
 
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + kWorkerCount * sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the finalized-geometry TesterServer chain");
-    line_t *packet_lines[kWorkerCount] = {0};
-    chain->workers_count               = kWorkerCount;
-    chain->contains_packet_node        = true;
-    chain->finalized                   = true;
-    chain->packet_lines                = packet_lines;
-    tester->chain                      = chain;
-
-    testerserver_tstate_t *ts = tunnelGetState(tester);
-    ts->packet_mode           = true;
+    // A valid stream-only chain isolates the tester's requirement for a packet line.
+    const bool packet_chain = geometry != kTesterServerFinalizedGeometryPacketModeWithoutPacketTopology &&
+                              geometry != kTesterServerFinalizedGeometryDestroyPacketModeWithoutPacketTopology;
+    tunnel_chain_t        *chain = twfChainCreateForWorkers((tunnel_t *[]) {tester}, 1, packet_chain, kChainWorkers);
+    testerserver_tstate_t *ts    = tunnelGetState(tester);
+    ts->packet_mode              = true;
 
     switch (geometry)
     {
@@ -1458,49 +1487,34 @@ static void finalizedPacketGeometryAbortBody(void *argument)
         testerserverTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterServerFinalizedGeometryMissingPacketSlot:
+        chain->packet_lines[0] = NULL;
         testerserverTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterServerFinalizedGeometryOutOfRangeWorker:
-        testerserverTunnelOnWorkerStop(tester, kWorkerCount);
+        discard tosSetCurrentWorker(kChainWorkers);
+        testerserverTunnelOnWorkerStop(tester, kChainWorkers);
         break;
-    case kTesterServerFinalizedGeometryWrongCurrentWorker: {
-        line_t *line    = twfLineCreate(tester->lstate_size);
-        line->wid       = 1;
-        packet_lines[1] = line;
-        discard tosSetCurrentWorker(0);
+    case kTesterServerFinalizedGeometryWrongCurrentWorker:
         testerserverTunnelOnWorkerStop(tester, 1);
         break;
-    }
-    case kTesterServerFinalizedGeometryPacketModeWithoutPacketTopology: {
-        line_t *line                = twfLineCreate(tester->lstate_size);
-        line->wid                   = 0;
-        packet_lines[0]             = line;
-        chain->contains_packet_node = false;
+    case kTesterServerFinalizedGeometryPacketModeWithoutPacketTopology:
         testerserverTunnelOnWorkerStop(tester, 0);
         break;
-    }
     case kTesterServerFinalizedGeometryDestroyMissingSlots:
         chain->packet_lines = NULL;
         testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
         break;
     case kTesterServerFinalizedGeometryDestroyMissingPacketSlot:
+        chain->packet_lines[1] = NULL;
         testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
         break;
-    case kTesterServerFinalizedGeometryDestroyWrongPacketOwner: {
-        line_t *line    = twfLineCreate(tester->lstate_size);
-        line->wid       = 1;
-        packet_lines[0] = line;
+    case kTesterServerFinalizedGeometryDestroyWrongPacketOwner:
+        chain->packet_lines[0] = chain->packet_lines[1];
         testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
         break;
-    }
-    case kTesterServerFinalizedGeometryDestroyPacketModeWithoutPacketTopology: {
-        line_t *line                = twfLineCreate(tester->lstate_size);
-        line->wid                   = 0;
-        packet_lines[0]             = line;
-        chain->contains_packet_node = false;
+    case kTesterServerFinalizedGeometryDestroyPacketModeWithoutPacketTopology:
         testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
         break;
-    }
     }
 }
 
@@ -1593,9 +1607,15 @@ static void casePacketConsumerAffinity(bool enabled)
     testerserver_lstate_t *selected = lineGetState(packet_lines[owner], tester);
     twfRequire(selected->request_rx_index == (enabled ? 1 : 0), "consumer selected the wrong worker slot");
     tosRequireNoProcessApiCall();
-    for (wid_t wid = 0; wid < 2; ++wid)
+    for (wid_t wid = 0; wid < env.count; ++wid)
     {
         testWorkerBindWID(wid);
+        twfBeginWorkerQuiesce(&env.workers[wid]);
+    }
+    for (wid_t wid = 0; wid < env.count; ++wid)
+    {
+        testWorkerBindWID(wid);
+        twfDrainWorkerDispatch(&env.workers[wid]);
         testerserverTunnelOnWorkerStop(tester, wid);
     }
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());

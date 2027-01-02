@@ -5,8 +5,8 @@
  * Checks: default/explicit/context dispatch across all 256 slots, consecutive boundary skips,
  * line isolation and reuse, creator and Init chain identity, Init/Est directions, repeated Est, Pause/Resume, Finish,
  * packet publication and the certified packet enqueue boundary. Normal relays clear state once and stay in the
- * route until Finish. Isolated cases reject managed progress on packet lines,
- * unbalanced holds and a replacement creator, even after death.
+ * route until Finish. Startup rollback can discard a raw companion. Isolated cases reject managed progress,
+ * raw packet disposal, invalid chain teardown, unbalanced holds and a replacement creator, even after death.
  * Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
  */
 #include "wwapi.h"
@@ -21,6 +21,19 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// A later pool-balance failure must not mask releasing a line before
+// the chain has checked every worker's slot.
+static bool forbid_line_release;
+void        __real_lineUnref(line_t *line);
+void        __wrap_lineUnref(line_t *line);
+
+void __wrap_lineUnref(line_t *line)
+{
+    if (forbid_line_release)
+        _Exit(26);
+    __real_lineUnref(line);
+}
 #endif
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -238,6 +251,28 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
             }
         }
     }
+}
+
+static void testPacketStartupRollback(void)
+{
+    tunnel_t *owner = tunnelCreate(NULL, 0, 0);
+    require(owner != NULL, "missing rollback fixture");
+    tunnel_chain_t *chain = twfChainCreateForWorkers(&owner, 1, true, 2);
+
+    // The source still owns a refused cross-worker handoff, including the pair's extra reference.
+    line_t *companion = lineCreateForWorker(0, chain, 1);
+    lineRef(companion);
+    lineReleaseUnregistered(companion);
+    twfReleaseObservedLine(companion);
+
+    // No worker has received Init. Teardown can outlive the worker registry.
+    testWorkerUnbindWID();
+    worker_t *registry = GSTATE.workers;
+    GSTATE.workers     = NULL;
+    twfChainDestroy(chain);
+    GSTATE.workers = registry;
+    testWorkerBindWID(0);
+    tunnelDestroy(owner);
 }
 
 /* Each window shares a still-active endpoint with the next window.
@@ -1158,6 +1193,94 @@ static input_result_t leavePacketUnread(tunnel_t *t, line_t *line, input_t *inpu
     return kInputReady;
 }
 
+static void testPacketOwnershipGuards(tunnel_chain_t *chain)
+{
+    line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
+    twfRequirePacketHold(packet);
+    require(atomicLoadU32Relaxed(&packet->allocation_refs) == 1, "idle packet line has another reference");
+
+    enum
+    {
+        kRawRelease,
+        kSwappedWorkers,
+        kDuplicateSlot,
+        kForeignChain,
+        kWrongRole,
+        kExtraHold,
+        kExtraReference,
+        kPendingTurn
+    };
+    const char *failures[] = {
+        [kRawRelease]     = "raw release disposed of an idle packet line",
+        [kSwappedWorkers] = "chain accepted swapped worker packet lines",
+        [kDuplicateSlot]  = "chain released a line before detecting a duplicate slot",
+        [kForeignChain]   = "chain accepted a foreign packet line for the same worker",
+        [kWrongRole]      = "chain accepted a raw line in a packet slot",
+        [kExtraHold]      = "chain consumed an outstanding packet delivery hold",
+        [kExtraReference] = "chain accepted a retained packet line at teardown",
+        [kPendingTurn]    = "chain accepted an outstanding packet progress notification",
+    };
+    for (unsigned mode = 0; mode < ARRAY_SIZE(failures); ++mode)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork packet ownership test");
+        if (child == 0)
+        {
+            const struct rlimit no_core = {0, 0};
+            discard             setrlimit(RLIMIT_CORE, &no_core);
+            // Change the chain identity while preserving the actual allocators. An
+            // unrelated pool imbalance must not disguise a missing ownership check.
+            generic_pool_t *foreign_pools[] = {chain->line_pools[0], chain->line_pools[1]};
+            switch (mode)
+            {
+            case kRawRelease:
+                break;
+            case kSwappedWorkers:
+                chain->packet_lines[0] = chain->packet_lines[1];
+                chain->packet_lines[1] = packet;
+                break;
+            case kDuplicateSlot:
+                chain->packet_lines[1] = packet;
+                break;
+            case kForeignChain:
+                packet->pools = foreign_pools;
+                break;
+            case kWrongRole:
+                packet->is_packet_line = false;
+                break;
+            case kExtraHold:
+                ++packet->lifetime_holds;
+                break;
+            case kExtraReference:
+                lineRef(chain->packet_lines[1]);
+                break;
+            case kPendingTurn: {
+                // A notification keeps the packet line linked without taking an extra reference.
+                tunnel_t *owner           = chain->tunnels.tuns[0];
+                owner->onProtocolProgress = unexpectedDelivery;
+                wloopEnterOperation();
+                if (! tunnelRequestTurn(owner, packet, true, false) ||
+                    ! tunnelNotifyPending(owner, packet, true, kNotifyTurn) || packet->lifetime_holds != 1 ||
+                    atomicLoadU32Relaxed(&packet->allocation_refs) != 1)
+                    _Exit(25);
+                break;
+            }
+            }
+            // A forked child cannot use the parent's worker-local pool even if
+            // the guard fails and this line reaches physical reclamation.
+            testWorkerUnbindWID();
+            forbid_line_release = true;
+            if (mode == kRawRelease)
+                lineReleaseUnregistered(packet);
+            else
+                tunnelchainDestroy(chain);
+            _Exit(24);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, failures[mode]);
+    }
+}
+
 static void testPacketDispatchGuards(tunnel_t *t, line_t *packet)
 {
     const char *failures[] = {"an unregistered thread dispatched a packet",
@@ -1210,6 +1333,7 @@ int main(void)
     testCaseSet("tunnel_bypass_test");
     twf_packet_workers_t workers;
     twfPacketWorkersSetup(&workers);
+    testPacketStartupRollback();
 #if defined(OS_LINUX)
     testRejectsForeignChain();
     testSelectedCreatorRetirement();
@@ -1242,6 +1366,9 @@ int main(void)
     for (unsigned i = 1; i < kMaxChainLen; ++i)
         tunnelBind(path[i - 1], path[i]);
     tunnel_chain_t *chain = twfChainCreateForWorkers(tunnels, ARRAY_SIZE(tunnels), true, ARRAY_SIZE(workers.pools));
+#if defined(OS_LINUX)
+    testPacketOwnershipGuards(chain);
+#endif
     testSingleParticipant(path);
     testFullActivePath(chain, path);
     testAdvisoryPauseResume(chain, path);

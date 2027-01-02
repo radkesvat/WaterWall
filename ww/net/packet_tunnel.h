@@ -24,6 +24,11 @@ tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size);
  * startup failure and stops submission. */
 bool packettunnelQueueInit(tunnel_t *origin, const atomic_bool *accepting);
 
+/* For a tunnel that zeroes its whole packet slot at worker Stop. During
+ * exclusive Destroy, check only the caller's own slots. A rollback before
+ * finalization has no packet state. */
+void packettunnelVerifyStateDrained(tunnel_t *self, packet_line_requirement_t requirement);
+
 /* Bridge only. Transfer the current packet unchanged through the matching
  * side of the peer on the same worker packet line. Generated replies use
  * the ordinary directional helpers. */
@@ -67,7 +72,7 @@ bool packettunnelConfigureLifecycleAnchor(tunnel_t *t, const char *name, TunnelF
 /** Resolve the configured publication neighbour after chaining. */
 bool packettunnelLifecycleAnchorBind(tunnel_t *t);
 
-/** Publish one device packet and enforce packet-line survival. */
+/** Publish one device packet on the bound path using the chain-owned worker line. */
 void packettunnelLifecycleAnchorPublish(tunnel_t *t, line_t *packet_line, sbuf_t *buf);
 
 /**

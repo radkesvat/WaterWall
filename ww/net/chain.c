@@ -297,6 +297,25 @@ bool tunnelchainFinalize(tunnel_chain_t *tc)
     return true;
 }
 
+line_t *tunnelchainCheckedPacketLine(const tunnel_chain_t *tc, wid_t wid, packet_line_requirement_t requirement)
+{
+    if (UNLIKELY(! tc || ! tc->finalized || ! tc->packet_lines || wid >= tc->workers_count ||
+                 (requirement == kPacketLineRequired && ! tc->contains_packet_node)))
+    {
+        LOGF("TunnelChain: invalid packet-line slot for worker %u", (unsigned) wid);
+        abortProgramNow(1);
+    }
+
+    line_t *line = tc->packet_lines[wid];
+    if (UNLIKELY(tc->contains_packet_node != (line != NULL) ||
+                 (line && (lineGetWID(line) != wid || line->pools != tc->line_pools || ! line->is_packet_line))))
+    {
+        LOGF("TunnelChain: packet-line ownership mismatch for worker %u", (unsigned) wid);
+        abortProgramNow(1);
+    }
+    return line;
+}
+
 bool tunnelchainIsWorkerPacketLine(tunnel_chain_t *tc, const line_t *l)
 {
     if (tc == NULL || l == NULL || tc->packet_lines == NULL)
@@ -311,22 +330,46 @@ bool tunnelchainIsWorkerPacketLine(tunnel_chain_t *tc, const line_t *l)
     return workerWIDIsRegistered(wid) && wid < tc->workers_count && tc->packet_lines[wid] == l;
 }
 
-void tunnelchainDestroy(tunnel_chain_t *tc)
+static void destroyPacketLines(tunnel_chain_t *tc)
 {
-    for (uint32_t i = 0; i < tc->workers_count; i++)
+    // Validate all slots before returning any storage. Even an alias in
+    // a later slot must be rejected while the original allocation is live.
+    for (wid_t wid = 0; wid < tc->workers_count; ++wid)
     {
-        if (tc->packet_lines && tc->packet_lines[i])
+        line_t *line = tunnelchainCheckedPacketLine(tc, wid, kPacketLineOptional);
+        // A pending progress request can outlive a turn without taking a reference.
+        if (UNLIKELY(line && (line->creator || lineHasParticipants(line) || line->lifetime_holds != 1 ||
+                              atomicLoadU32Relaxed(&line->allocation_refs) != 1 || line->dispatch_queue ||
+                              line->progress_link.next)))
         {
-            lineReleaseUnregistered(tc->packet_lines[i]);
+            LOGF("TunnelChain: worker %u packet line still has outstanding work or references", (unsigned) wid);
+            abortProgramNow(1);
         }
     }
+    if (! tc->contains_packet_node)
+        return;
+
+    for (wid_t wid = 0; wid < tc->workers_count; ++wid)
+    {
+        line_t *line          = tc->packet_lines[wid];
+        tc->packet_lines[wid] = NULL;
+        line->lifetime_holds  = 0;
+        lineUnref(line);
+    }
+}
+
+void tunnelchainDestroy(tunnel_chain_t *tc)
+{
+    if (tc->finalized)
+        destroyPacketLines(tc);
+
     /* Final release uses either the exact owner-local pool or the pool family's
      * shared master through stable provenance metadata. Keep the complete pool
      * family alive until every packet-line and external scheduling reference
      * has returned; the checked-out count enforces that ordering. */
     if (tc->masterpool_line_pool && masterpoolGetCheckedOut(tc->masterpool_line_pool) != 0)
     {
-        LOGF("TunnelChain: line-pool family still has %zu outstanding physical reference(s) at teardown",
+        LOGF("TunnelChain: line-pool family still has %zu outstanding allocation(s) at teardown",
              masterpoolGetCheckedOut(tc->masterpool_line_pool));
         abortProgramNow(1);
     }

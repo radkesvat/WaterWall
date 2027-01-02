@@ -442,6 +442,26 @@ static void caseRejectStream(void)
     fixtureTeardown(&fixture);
 }
 
+static void cleanupWithoutWorker(void *argument)
+{
+    junk_fixture_t fixture;
+    fixtureSetup(&fixture, true);
+    testWorkerUnbindWID();
+    if (argument)
+        discard junkdatagramsenderFinishPacketLine(fixture.junk, fixture.line);
+    else
+        junkdatagramsenderTunnelOnWorkerStop(fixture.junk, 0);
+}
+
+static void casePacketCleanupRequiresOwner(void)
+{
+    twfSetCase("JunkDatagramSender rejects packet cleanup outside the owner worker");
+    tosResetProcessApi(true);
+    bool finish = true;
+    tosRequireChildExit("an unregistered packet worker Stop", cleanupWithoutWorker, NULL, kTosChildDirectAbort);
+    tosRequireChildExit("an unregistered packet Finish", cleanupWithoutWorker, &finish, kTosChildDirectAbort);
+}
+
 int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom(), "secure random provider initialization failed");
@@ -459,6 +479,7 @@ int main(void)
     caseNormalFinishSuppressesDelayedJunk(true);
     caseNormalFinishSuppressesDelayedJunk(false);
     caseOwnerDestroysBeforeDelayedJunk();
+    casePacketCleanupRequiresOwner();
 
     frandThreadCleanup();
     frandGlobalCleanup();

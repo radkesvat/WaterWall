@@ -28,16 +28,8 @@ void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 
 void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    assert(currentThreadOwnsWorker(wid));
-    usercontroller_tstate_t *ts = tunnelGetState(t);
-    if (ts->worker_states != NULL && wid < ts->worker_count)
-    {
-        tunnel_chain_t *chain = tunnelGetChain(t);
-        if (chain != NULL && chain->finalized && chain->contains_packet_node)
-        {
-            line_t *packet = tunnelchainGetWorkerPacketLine(chain, wid);
-            if (usercontrollerGetLineState(t, packet)->phase == kUserControllerOpen)
-                usercontrollerLinestateDestroy(t, packet, kLineCleanupNormal);
-        }
-    }
+    workerRequireOwner(wid);
+    line_t *packet = tunnelchainCheckedPacketLine(tunnelGetChain(t), wid, kPacketLineOptional);
+    if (packet != NULL)
+        usercontrollerLinestateDestroy(t, packet, kLineCleanupNormal);
 }

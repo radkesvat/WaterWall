@@ -41,6 +41,15 @@ bool currentThreadOwnsWorker(wid_t wid)
     return workerWIDIsRegistered(current) && current == wid;
 }
 
+void workerRequireOwner(wid_t wid)
+{
+    if (UNLIKELY(! currentThreadOwnsWorker(wid)))
+    {
+        LOGF("Worker: operation must run on worker %d", workerWIDForLog(wid));
+        abortProgramNow(1);
+    }
+}
+
 void workerBindCurrentThread(worker_t *worker)
 {
     if (UNLIKELY(worker == NULL || ! GSTATE.flag_initialized || WORKERS == NULL))

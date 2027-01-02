@@ -17,6 +17,9 @@ if(TARGET ww)
 
   waterwall_add_native_executable(tunnel_bypass_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/tunnel_bypass_test.c)
   target_link_libraries(tunnel_bypass_test PRIVATE ww)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(tunnel_bypass_test PRIVATE "-Wl,--wrap=lineUnref")
+  endif()
   add_waterwall_unit_test(waterwall.tunnel_bypass_unit tunnel_bypass_test "unit;net;line;chain")
 
   waterwall_add_native_executable(chain_node_limit_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/chain_node_limit_test.c)

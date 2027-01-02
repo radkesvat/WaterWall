@@ -8,7 +8,6 @@
 enum
 {
     kTesterClientChunkCount                = 11,
-    kTesterClientMaxWorkers                = 254,
     kTesterClientStartDelayMs              = 100,
     kTesterClientWatchdogMs                = 30000,
     kTesterClientSplitPayloadDelayMs       = 1,
@@ -61,7 +60,7 @@ typedef struct testerclient_tstate_s
     atomic_uint                          packet_ipv4_identification;
     testerclient_packet_ipv4_transport_e packet_ipv4_transport;
     address_context_t                    initial_dest_context;
-    testerclient_worker_state_t          workers[kTesterClientMaxWorkers];
+    testerclient_worker_state_t          workers[MAX_ORDINARY_WORKERS];
     bool                                 initial_dest_context_enabled;
 } testerclient_tstate_t;
 
@@ -94,7 +93,6 @@ enum
 WW_EXPORT void         testerclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *testerclientTunnelCreate(node_t *node);
 
-void testerclientTunnelOnPrepare(tunnel_t *t);
 void testerclientStartLine(tunnel_t *t, line_t *l);
 void testerclientTunnelOnStart(tunnel_t *t);
 void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);

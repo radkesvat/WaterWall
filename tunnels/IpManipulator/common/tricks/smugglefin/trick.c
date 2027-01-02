@@ -421,12 +421,6 @@ static void smugglefintrickFlushQueuedPackets(tunnel_t *t, line_t *l,
                                : ipmanipulatorDownstreamPayloadAfterSmuggleFin,
                            t,
                            entry->buf);
-
-        if (! lineIsAlive(l))
-        {
-            LOGF("IpManipulator: worker packet line died while replaying smuggle-fin queued packets");
-            abortProgramNow(1);
-        }
     }
 
     memoryFree(queued_packets);
@@ -506,10 +500,7 @@ static void smugglefintrickRunDelayedRelease(void *worker, void *arg1, void *arg
     smugglefintrick_release_context_t *context = arg3;
 
     assert(lineIsOnCurrentWorker(l));
-    if (lineIsAlive(l))
-    {
-        smugglefintrickReleaseQueuedPacketsNow(t, l, context);
-    }
+    smugglefintrickReleaseQueuedPacketsNow(t, l, context);
 
     memoryFree(context);
     lineUnref(l);
@@ -620,14 +611,6 @@ static void smugglefintrickRunHandoffMessage(void *worker_arg, void *arg1, void 
     assert(lineGetWID(owner_line) == worker->wid);
     discard worker;
 
-    if (! lineIsAlive(owner_line))
-    {
-        memoryFree(message);
-        lineUnref(owner_line);
-        LOGF("IpManipulator: worker packet line died before a smuggle-fin handoff ran");
-        abortProgramNow(1);
-    }
-
     if (! lineCanStartWork(owner_line, t))
     {
         memoryFree(message);
@@ -692,13 +675,6 @@ static void smugglefintrickRunHandoffMessage(void *worker_arg, void *arg1, void 
     }
 
     lineDeliverPayload(owner_line, ipmanipulatorDownstreamPayloadAfterSmuggleFin, t, buf);
-    if (! lineIsAlive(owner_line))
-    {
-        lineUnref(owner_line);
-        LOGF("IpManipulator: worker packet line died while resuming a smuggle-fin handoff");
-        abortProgramNow(1);
-    }
-
     lineUnref(owner_line);
 }
 
@@ -870,7 +846,6 @@ bool smugglefintrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     smugglefintrickScheduleQueuedRelease(t, l, state->trick_smuggle_fin_pause_timeout_ms, timeout_context);
 
-    lineRef(l);
     sbufSetRecalculateChecksum(fin_packet, true);
 
     /*
@@ -878,14 +853,6 @@ bool smugglefintrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
      * checksum/protocol ordering without adding a portghost trailer.
      */
     ipmanipulatorEmitUpstreamPreservingTuple(t, l, fin_packet, smugglefintrickForwardRealFin);
-
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        LOGF("IpManipulator: worker packet line died during smuggle-fin send");
-        abortProgramNow(1);
-    }
-    lineUnref(l);
 
     LOGD("IpManipulator: smuggle-fin sent a mirrored FIN packet to \"%s\" and paused flow generation %u",
          state->trick_real_fin_upstream_node != NULL ? state->trick_real_fin_upstream_node->name : "(null)",

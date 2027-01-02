@@ -175,11 +175,6 @@ static void packetAffinityDrain(worker_t *worker, packet_affinity_queue_t *queue
                 affinity->tagged_continuation(affinity->tunnel, line, record->buf, record->token);
             else
                 affinity->continuation(affinity->tunnel, line, record->buf);
-            if (! lineIsAlive(line))
-            {
-                LOGF("PacketAffinity: continuation destroyed its worker packet line");
-                abortProgramNow(1);
-            }
         }
         else
             bufferpoolReuseBuffer(worker->buffer_pool, record->buf);

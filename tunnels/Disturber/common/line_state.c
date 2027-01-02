@@ -51,8 +51,6 @@ void disturberLinestateDestroy(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    assert(l != NULL && lineIsOnCurrentWorker(l));
-
     disturber_lstate_t *ls = lineGetState(l, t);
     if (ls->upstream.held_payload != NULL)
     {

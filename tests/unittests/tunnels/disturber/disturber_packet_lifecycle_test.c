@@ -59,7 +59,7 @@ static void fixtureDownstreamInit(tunnel_t *t, line_t *line)
     twfPrevInit(t, line);
 }
 
-static void fixtureSetup(disturber_fixture_t *fixture)
+static void fixtureBuildChain(disturber_fixture_t *fixture, bool packet)
 {
     memoryZero(fixture, sizeof(*fixture));
     tosWorkerEnvSetup(&fixture->env, kDisturberTestWorkerCount, kDisturberTestLargeBuffer, kDisturberTestSmallBuffer);
@@ -75,13 +75,17 @@ static void fixtureSetup(disturber_fixture_t *fixture)
     tunnelBind(fixture->disturber, fixture->next);
 
     tunnel_t *path[]      = {fixture->prev, fixture->disturber, fixture->next};
-    fixture->chain        = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, kDisturberTestWorkerCount);
+    fixture->chain        = twfChainCreateForWorkers(path, ARRAY_SIZE(path), packet, kDisturberTestWorkerCount);
     fixture->packet_lines = fixture->chain->packet_lines;
 
     disturber_tstate_t *state = tunnelGetState(fixture->disturber);
     state->disturb_upstream   = true;
     state->disturb_downstream = true;
+}
 
+static void fixtureSetup(disturber_fixture_t *fixture)
+{
+    fixtureBuildChain(fixture, true);
     for (wid_t wid = 0; wid < kDisturberTestWorkerCount; ++wid)
     {
         const wid_t previous_wid = tosSetCurrentWorker(wid);
@@ -114,21 +118,19 @@ static void fixtureTeardown(disturber_fixture_t *fixture)
      * line memory. */
     for (wid_t wid = 0; wid < kDisturberTestWorkerCount; ++wid)
     {
-        line_t *line = fixture->packet_lines[wid];
-        if (line == NULL)
-        {
-            continue;
-        }
-
         const wid_t previous_wid = tosSetCurrentWorker(wid);
         disturberTunnelOnWorkerStop(fixture->disturber, wid);
-        twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "packet line not ready for chain teardown");
-        twfRequireLineStateZeroed(line, fixture->disturber, "packet Stop retained Disturber state");
+        line_t *line = fixture->packet_lines[wid];
+        if (line != NULL)
+        {
+            twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "packet line not ready for chain teardown");
+            twfRequireLineStateZeroed(line, fixture->disturber, "packet Stop retained Disturber state");
+        }
         discard tosSetCurrentWorker(previous_wid);
     }
     disturberTunnelDestroy(fixture->disturber, wwLifecycleProcessShutdown());
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool),
-                       kDisturberTestWorkerCount,
+                       fixture->chain->contains_packet_node ? kDisturberTestWorkerCount : 0,
                        "expected only the packet lines to remain checked out");
     tunnelchainDestroy(fixture->chain);
     tunnelDestroy(fixture->next);
@@ -558,21 +560,25 @@ static void caseWorkerStopAllowsFinalizedStreamOnlySlot(void)
     tosResetProcessApi(true);
 
     disturber_fixture_t fixture;
-    fixtureSetup(&fixture);
-
-    line_t *saved_packet_line           = fixture.packet_lines[1];
-    fixture.packet_lines[1]             = NULL;
-    fixture.chain->contains_packet_node = false;
-    const wid_t previous_wid            = tosSetCurrentWorker(1);
-
-    disturberTunnelOnWorkerStop(fixture.disturber, 1);
-
-    discard tosSetCurrentWorker(previous_wid);
-    fixture.packet_lines[1]             = saved_packet_line;
-    fixture.chain->contains_packet_node = true;
-    twfRequire(lineIsAlive(saved_packet_line), "worker Stop destroyed a finalized stream-only packet slot");
+    fixtureBuildChain(&fixture, false);
+    line_t *line = fixtureNormalLine(&fixture);
+    tunnelCloseFrom(fixture.prev, line);
+    twfReleaseObservedLine(line);
+    fixtureTeardown(&fixture);
     tosRequireNoProcessApiCall();
+}
 
+static void caseClassificationUsesOnlyLocalSlot(void)
+{
+    twfSetCase("disturber classifies a worker line independently of the other worker's slot");
+    disturber_fixture_t fixture;
+    fixtureSetup(&fixture);
+    // Hide the unrelated slot only during this check. Worker 0 must never inspect worker 1's state.
+    line_t *other           = fixture.packet_lines[1];
+    fixture.packet_lines[1] = NULL;
+    twfRequire(disturberIsWorkerPacketLine(fixture.disturber, fixture.packet_lines[0]),
+               "the other worker's slot changed local packet identity");
+    fixture.packet_lines[1] = other;
     fixtureTeardown(&fixture);
 }
 
@@ -616,6 +622,7 @@ typedef enum disturber_finalized_geometry_case_e
     kDisturberFinalizedGeometryPacketFinishWrongSlotOwner,
     kDisturberFinalizedGeometryPacketFinishOnStreamOnlyTopology,
     kDisturberFinalizedGeometryPacketFinishWrongCurrentWorker,
+    kDisturberFinalizedGeometryForeignPacketLine,
     kDisturberFinalizedGeometryLineStateDestroyWrongCurrentWorker,
     kDisturberFinalizedGeometryDestroyMissingSlots,
     kDisturberFinalizedGeometryDestroyMissingPacketSlot,
@@ -628,7 +635,11 @@ static void finalizedGeometryAbortBody(void *argument)
     const disturber_finalized_geometry_case_e geometry = (disturber_finalized_geometry_case_e) (uintptr_t) argument;
 
     disturber_fixture_t fixture;
-    fixtureSetup(&fixture);
+    // Start Destroy probes with drained state so only the injected geometry can reject teardown.
+    if (geometry >= kDisturberFinalizedGeometryDestroyMissingSlots)
+        fixtureBuildChain(&fixture, true);
+    else
+        fixtureSetup(&fixture);
     line_t *packet_line_0 = fixture.packet_lines[0];
 
     switch (geometry)
@@ -661,7 +672,7 @@ static void finalizedGeometryAbortBody(void *argument)
         disturberTunnelUpstreamFinish(fixture.disturber, packet_line_0);
         break;
     case kDisturberFinalizedGeometryPacketFinishWrongSlotOwner:
-        packet_line_0->wid = 1;
+        fixture.packet_lines[0] = fixture.packet_lines[1];
         disturberTunnelUpstreamFinish(fixture.disturber, packet_line_0);
         break;
     case kDisturberFinalizedGeometryPacketFinishOnStreamOnlyTopology:
@@ -670,8 +681,14 @@ static void finalizedGeometryAbortBody(void *argument)
         break;
     case kDisturberFinalizedGeometryPacketFinishWrongCurrentWorker:
         discard tosSetCurrentWorker(0);
-        disturberPacketLineFinish(fixture.disturber, fixture.packet_lines[1]);
+        disturberTunnelUpstreamFinish(fixture.disturber, fixture.packet_lines[1]);
         break;
+    case kDisturberFinalizedGeometryForeignPacketLine: {
+        tunnel_t       *peer  = tunnelCreate(NULL, 0, 0);
+        tunnel_chain_t *other = twfChainCreate(&peer, 1, true);
+        discard         disturberIsWorkerPacketLine(fixture.disturber, tunnelchainGetWorkerPacketLine(other, 0));
+        break;
+    }
     case kDisturberFinalizedGeometryLineStateDestroyWrongCurrentWorker:
         discard tosSetCurrentWorker(0);
         disturberLinestateDestroy(fixture.disturber, fixture.packet_lines[1]);
@@ -685,7 +702,7 @@ static void finalizedGeometryAbortBody(void *argument)
         disturberTunnelDestroy(fixture.disturber, wwLifecycleProcessShutdown());
         break;
     case kDisturberFinalizedGeometryDestroyWrongSlotOwner:
-        packet_line_0->wid = 1;
+        fixture.packet_lines[0] = fixture.packet_lines[1];
         disturberTunnelDestroy(fixture.disturber, wwLifecycleProcessShutdown());
         break;
     case kDisturberFinalizedGeometryDestroyUnexpectedStreamOnlyPacketSlot:
@@ -740,6 +757,10 @@ static void caseFinalizedPacketGeometryAborts(void)
                         finalizedGeometryAbortBody,
                         (void *) (uintptr_t) kDisturberFinalizedGeometryPacketFinishWrongCurrentWorker,
                         kTosChildDirectAbort);
+    tosRequireChildExit("a packet line from another chain on the same worker",
+                        finalizedGeometryAbortBody,
+                        (void *) (uintptr_t) kDisturberFinalizedGeometryForeignPacketLine,
+                        kTosChildDirectAbort);
     tosRequireChildExit("foreign worker packet state destruction",
                         finalizedGeometryAbortBody,
                         (void *) (uintptr_t) kDisturberFinalizedGeometryLineStateDestroyWrongCurrentWorker,
@@ -768,16 +789,19 @@ static void residualPacketStateDestroyBody(void *argument)
 {
     discard argument;
 
+    // Keep worker 0 unused so Destroy must inspect worker 1 to find the residue.
     disturber_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureBuildChain(&fixture, true);
 
     disturber_tstate_t *state          = tunnelGetState(fixture.disturber);
     state->chance_payload_out_of_order = 100;
 
-    line_t *line = fixture.packet_lines[1];
-    fixtureReinitializeLineState(&fixture, line);
     const wid_t previous_wid = tosSetCurrentWorker(1);
+    line_t     *line         = fixture.packet_lines[1];
+    tunnelNextUpstreamInit(fixture.prev, line);
     tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0xD4)));
+    const disturber_lstate_t *ls = lineGetState(line, fixture.disturber);
+    twfRequire(ls->upstream.held_payload != NULL, "worker 1 did not retain the out-of-order packet");
     discard tosSetCurrentWorker(previous_wid);
 
     /* Destroy runs as worker 0 after worker 1 has gone away in production. It
@@ -933,6 +957,7 @@ int main(void)
     caseDownstreamFinishSuppressesQueuedUpstreamReflection();
     caseWorkerStopSettlesPacketStateOnOwnerWorker();
     caseWorkerStopAllowsFinalizedStreamOnlySlot();
+    caseClassificationUsesOnlyLocalSlot();
     caseValidNormalLineInPacketChainKeepsNormalFinishRole();
     caseFinalizedPacketGeometryAborts();
     caseDestroyRejectsUndrainedFinalizedPacketState();

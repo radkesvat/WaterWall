@@ -158,8 +158,9 @@ static inline void lineRef(line_t *line)
  */
 void lineUnref(line_t *line);
 
-/* Discard a raw allocation or release a worker packet line at chain teardown.
- * Only the dispatcher releases the initial reference of a registered line. */
+/* Discard a raw allocation before creator registration. Other physical
+ * references can outlast this hold. Only the dispatcher ends a registered
+ * normal line and only chain teardown releases a worker packet line. */
 void lineReleaseUnregistered(line_t *line);
 
 /**

@@ -1005,6 +1005,7 @@ static void caseScopeRetirement(bool cancel)
 
 static input_result_t outputSink(tunnel_t *t, line_t *line, input_t *input)
 {
+    twfRequireEqualU32(twfLineRefCount(line), 1, "PTC retained the packet line during output");
     sbuf_t *buffer = inputTake(input);
     discard t;
     twfRequire(output_inline || wwLwipEngineCurrent() == NULL, "arbitrary neighbour entered active engine");

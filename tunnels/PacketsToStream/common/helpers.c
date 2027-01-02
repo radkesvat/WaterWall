@@ -59,22 +59,8 @@ static bool packetstostreamArmTimeoutTimer(tunnel_t *t, wid_t wid)
 static void packetstostreamDisarmTimeoutTimer(tunnel_t *t, wid_t wid)
 {
     packetstostream_tstate_t *ts = tunnelGetState(t);
-
-    if (ts->worker_timeout_timers == NULL)
-    {
-        return;
-    }
-
-    wtimer_t **timer_slot = &ts->worker_timeout_timers[wid];
-
-    if (*timer_slot == NULL)
-    {
-        return;
-    }
-
-    weventSetUserData(*timer_slot, NULL);
-    wtimerDelete(*timer_slot);
-    *timer_slot = NULL;
+    if (ts->worker_timeout_timers != NULL)
+        wtimerDeleteAndClear(&ts->worker_timeout_timers[wid]);
 }
 
 typedef struct
@@ -388,7 +374,7 @@ void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)
     assert(ts->worker_timers != NULL && ts->worker_timers[wid] == timer);
 
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), wid);
-    assert(packet_line != NULL && lineIsAlive(packet_line));
+    assert(packet_line != NULL);
 
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
     // A replacement may be waiting on its owner-local fallback wake.

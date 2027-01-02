@@ -408,11 +408,7 @@ static void packetgeneratorSendReadyPackets(void *userdata)
          * Publish progress before a receiver can pause or stop this worker. */
         slot->timer             = NULL;
         slot->next_packet_index = current_index + 1U;
-        if (! lineCallWithRefWithBuf(slot->line, tunnelNextUpstreamPayload, slot->tunnel, buf))
-        {
-            LOGF("PacketGenerator: worker packet line died during payload send");
-            abortProgramNow(1);
-        }
+        tunnelNextUpstreamPayload(slot->tunnel, slot->line, buf);
     }
 }
 
@@ -433,13 +429,6 @@ void packetgeneratorPrepareRuntime(tunnel_t *t)
     if (t->next == NULL)
     {
         LOGF("PacketGenerator: must have a next tunnel");
-        startupFailureRecord(1);
-        return;
-    }
-
-    if (chain == NULL || chain->packet_lines == NULL)
-    {
-        LOGF("PacketGenerator: packet lines are required for this layer-3 chain head");
         startupFailureRecord(1);
         return;
     }
@@ -641,13 +630,7 @@ void packetgeneratorStartWorker(void *worker_ptr, void *arg1, void *arg2, void *
         return;
     }
 
-    slot->line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
-    if (slot->line == NULL || ! lineIsAlive(slot->line))
-    {
-        LOGF("PacketGenerator: worker %u packet line is not available", (unsigned int) worker->wid);
-        abortProgramNow(1);
-    }
-
+    slot->line              = tunnelchainCheckedPacketLine(tunnelGetChain(t), worker->wid, kPacketLineRequired);
     slot->next_packet_index = slot->packet_index_begin;
     packetgeneratorSendReadyPackets(slot);
 }

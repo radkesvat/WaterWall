@@ -247,10 +247,10 @@ void lineClearUsers(line_t *const line)
 
 void lineReleaseUnregistered(line_t *line)
 {
-    if (UNLIKELY(line->creator != NULL || line->lifetime_holds != 1 || lineHasParticipants(line)))
+    if (UNLIKELY(line->is_packet_line || line->creator != NULL || line->lifetime_holds != 1 ||
+                 lineHasParticipants(line)))
     {
-        LOGF("lineReleaseUnregistered: expected a raw allocation or idle worker packet line with its sole lifetime "
-             "hold");
+        LOGF("lineReleaseUnregistered: expected a raw allocation with its initial hold");
         abortProgramNow(1);
     }
     line->lifetime_holds = 0;

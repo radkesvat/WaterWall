@@ -264,7 +264,10 @@ void ipmanipulatorEmitUpstreamPreservingTuple(tunnel_t *t, line_t *l, sbuf_t *bu
 static input_result_t receiveMirroredFin(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
-    discard l;
+    // Only the chain and an accepted timeout own references on the first send.
+    if (mirrored_fin_packets == 0)
+        require(atomicLoadU32Relaxed(&l->allocation_refs) == (g_schedule_should_fail ? 1U : 2U),
+                "unexpected packet reference count during the first mirrored FIN");
     mirrored_fin_packets++;
     inputDrop(input);
     return kInputReady;

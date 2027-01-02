@@ -1409,163 +1409,115 @@ static void casePacketWorkerStopSettlesOwnerState(void)
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
 
-    /* onDestroy runs after owner-worker drains and must not revisit their pools. */
+    /* Destroy must still validate the line slots after worker resources are gone. */
+    tosWorkerEnvTeardown(&env);
     packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
     tunnelchainDestroy(chain);
-    tosWorkerEnvTeardown(&env);
 }
 
-static void residualPacketStateDestroyBody(void *argument)
+typedef enum
 {
-    discard argument;
+    kUndrainedPacketState,
+    kUndrainedPacketProgress,
+    kMissingPacketArray,
+    kWrongPacketSlotOwner,
+    kOutOfRangeWorker,
+    kForeignWorkerQuiesce,
+    kForeignWorkerStop,
+    kUnexpectedPacketAtStop,
+    kUnexpectedPacketAtDestroy,
+    kStreamOnlyAtStop,
+    kStreamOnlyAtDestroy
+} packet_lifecycle_fault_t;
 
-    tos_worker_env_t env;
-    tosWorkerEnvSetup(&env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
-
-    tunnel_t *p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
-    twfRequire(p2s != NULL, "failed to create the residual PacketsToStream fixture");
-
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the residual PacketsToStream chain");
-    line_t *packet_lines[1]     = {twfLineCreate(p2s->lstate_size)};
-    chain->workers_count        = 1;
-    chain->finalized            = true;
-    chain->contains_packet_node = true;
-    chain->packet_lines         = packet_lines;
-    p2s->chain                  = chain;
-
-    packetstostream_lstate_t *ls = lineGetState(packet_lines[0], p2s);
-    ls->record                   = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0]));
-
-    packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
-}
-
-static void caseDestroyRejectsUndrainedFinalizedPacketState(void)
+static void packetLifecycleFault(void *argument)
 {
-    twfSetCase("packetstostream Destroy rejects undrained finalized packet state");
-    tosResetProcessApi(true);
-    tosRequireChildExit("the undrained packet state", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
-    tosResetProcessApi(true);
-}
-
-static void missingPacketArrayDestroyBody(void *argument)
-{
-    discard argument;
-
-    tunnel_t *p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
-    twfRequire(p2s != NULL, "failed to create the missing-array PacketsToStream fixture");
-
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the missing-array PacketsToStream chain");
-    chain->workers_count        = 1;
-    chain->finalized            = true;
-    chain->contains_packet_node = true;
-    p2s->chain                  = chain;
-
-    packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
-}
-
-static void wrongOwnerPacketLineDestroyBody(void *argument)
-{
-    discard argument;
-
-    tunnel_t *p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
-    twfRequire(p2s != NULL, "failed to create the wrong-owner PacketsToStream fixture");
-
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the wrong-owner PacketsToStream chain");
-    line_t *packet_lines[1]     = {twfLineCreate(p2s->lstate_size)};
-    packet_lines[0]->wid        = 1;
-    chain->workers_count        = 1;
-    chain->finalized            = true;
-    chain->contains_packet_node = true;
-    chain->packet_lines         = packet_lines;
-    p2s->chain                  = chain;
-
-    packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
-}
-
-static void caseDestroyRejectsFinalizedChainWithoutPacketLines(void)
-{
-    twfSetCase("packetstostream Destroy rejects a finalized chain without packet lines");
-    tosResetProcessApi(true);
-    tosRequireChildExit("the missing packet-line array", missingPacketArrayDestroyBody, NULL, kTosChildDirectAbort);
-    tosRequireChildExit("a wrong-owner packet-line slot", wrongOwnerPacketLineDestroyBody, NULL, kTosChildDirectAbort);
-    tosResetProcessApi(true);
-}
-
-static void outOfRangeWorkerStopBody(void *argument)
-{
-    discard argument;
-
+    const packet_lifecycle_fault_t fault = (packet_lifecycle_fault_t) (uintptr_t) argument;
     tos_worker_env_t env;
     tosWorkerEnvSetup(&env, 2, kTestLargeBufferSize, kTestSmallBufferSize);
-
     tunnel_t *p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
-    twfRequire(p2s != NULL, "failed to create the out-of-range PacketsToStream fixture");
-
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the out-of-range PacketsToStream chain");
-    line_t *packet_lines[1]     = {twfLineCreate(p2s->lstate_size)};
-    chain->workers_count        = 1;
-    chain->finalized            = true;
-    chain->contains_packet_node = true;
-    chain->packet_lines         = packet_lines;
-    p2s->chain                  = chain;
-
-    discard tosSetCurrentWorker(1);
-    packetstostreamTunnelOnWorkerStop(p2s, 1);
-}
-
-static void caseWorkerStopRejectsFinalizedOutOfRangeWorker(void)
-{
-    twfSetCase("packetstostream worker Stop rejects an out-of-range finalized worker");
-    tosResetProcessApi(true);
-    tosRequireChildExit("the out-of-range packet-line worker", outOfRangeWorkerStopBody, NULL, kTosChildDirectAbort);
-    tosResetProcessApi(true);
-}
-
-static void streamOnlyFinalizedPacketGeometryBody(void *argument)
-{
-    const bool destroy = argument != NULL;
-
-    tos_worker_env_t env;
-    tosWorkerEnvSetup(&env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
-
-    tunnel_t *p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
-    twfRequire(p2s != NULL, "failed to create the stream-only geometry PacketsToStream fixture");
-
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate the stream-only geometry PacketsToStream chain");
-    line_t *packet_lines[1] = {twfLineCreate(p2s->lstate_size)};
-    chain->workers_count    = 1;
-    chain->finalized        = true;
-    /* A non-NULL slot cannot coexist with a finalized stream-only chain. */
-    chain->packet_lines = packet_lines;
-    p2s->chain          = chain;
-
-    if (destroy)
+    twfRequire(p2s != NULL, "failed to create PacketsToStream");
+    const bool      packet = fault != kStreamOnlyAtStop && fault != kStreamOnlyAtDestroy;
+    tunnel_chain_t *chain  = twfChainCreateForWorkers(&p2s, 1, packet, fault == kOutOfRangeWorker ? 1 : 2);
+    switch (fault)
     {
+    case kUndrainedPacketState: {
+        line_t                   *line = tunnelchainGetWorkerPacketLine(chain, 0);
+        packetstostream_lstate_t *ls   = lineGetState(line, p2s);
+        ls->record                     = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+        packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
+        break;
+    }
+    case kUndrainedPacketProgress: {
+        // A missed Stop can leave only scalar state on the second worker.
+        discard                   tosSetCurrentWorker(1);
+        line_t                   *line = tunnelchainGetWorkerPacketLine(chain, 1);
+        packetstostream_lstate_t *ls   = lineGetState(line, p2s);
+        ls->paused                     = true;
         tosWorkerEnvTeardown(&env);
         packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
-        return;
+        break;
     }
-
-    packetstostreamTunnelOnWorkerStop(p2s, 0);
+    case kMissingPacketArray:
+        chain->packet_lines = NULL;
+        packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
+        break;
+    case kWrongPacketSlotOwner:
+        chain->packet_lines[0] = chain->packet_lines[1];
+        packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
+        break;
+    case kOutOfRangeWorker:
+        discard tosSetCurrentWorker(1);
+        packetstostreamTunnelOnWorkerStop(p2s, 1);
+        break;
+    case kForeignWorkerQuiesce:
+        packetstostreamTunnelOnWorkerQuiesce(p2s, 1);
+        break;
+    case kForeignWorkerStop:
+        packetstostreamTunnelOnWorkerStop(p2s, 1);
+        break;
+    case kUnexpectedPacketAtStop:
+    case kStreamOnlyAtStop:
+        chain->contains_packet_node = false;
+        packetstostreamTunnelOnWorkerStop(p2s, 0);
+        break;
+    case kUnexpectedPacketAtDestroy:
+    case kStreamOnlyAtDestroy:
+        chain->contains_packet_node = false;
+        tosWorkerEnvTeardown(&env);
+        packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
+        break;
+    }
 }
 
-static void caseFinalizedStreamOnlyPacketGeometryAborts(void)
+static void casePacketLifecycleInvariants(void)
 {
-    twfSetCase("packetstostream finalized stream-only packet geometry aborts");
+    twfSetCase("PacketsToStream requires an owner packet slot and drained state");
     tosResetProcessApi(true);
-    tosRequireChildExit("stream-only packet geometry at worker Stop",
-                        streamOnlyFinalizedPacketGeometryBody,
-                        NULL,
-                        kTosChildDirectAbort);
-    tosRequireChildExit("stream-only packet geometry at Destroy",
-                        streamOnlyFinalizedPacketGeometryBody,
-                        (void *) "destroy",
-                        kTosChildDirectAbort);
+    // Startup can unwind a constructed tunnel before any packet slots exist.
+    node_t          node  = {.type = (char *) "PacketsToStream"};
+    tunnel_t       *p2s   = tunnelCreate(&node, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
+    tunnel_chain_t *chain = tunnelchainCreate(1);
+    twfRequire(p2s && chain && tunnelchainInsert(chain, p2s), "failed to prepare unfinalized packet chain");
+    packetstostreamTunnelDestroy(p2s, wwLifecycleStartupRollback());
+    tunnelchainDestroy(chain);
+    tosRequireNoProcessApiCall();
+
+    static const char *const labels[] = {
+        [kUndrainedPacketState]      = "undrained packet state",
+        [kUndrainedPacketProgress]   = "undrained packet pause on the second worker",
+        [kMissingPacketArray]        = "missing packet-line array",
+        [kWrongPacketSlotOwner]      = "wrong-owner packet-line slot",
+        [kOutOfRangeWorker]          = "out-of-range packet-line worker",
+        [kForeignWorkerQuiesce]      = "foreign worker Quiesce",
+        [kForeignWorkerStop]         = "foreign worker Stop",
+        [kUnexpectedPacketAtStop]    = "unexpected packet in a stream-only chain at Stop",
+        [kUnexpectedPacketAtDestroy] = "unexpected packet in a stream-only chain at Destroy",
+        [kStreamOnlyAtStop]          = "missing required packet topology at Stop",
+        [kStreamOnlyAtDestroy]       = "missing required packet topology at Destroy",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(labels); ++i)
+        tosRequireChildExit(labels[i], packetLifecycleFault, (void *) (uintptr_t) i, kTosChildDirectAbort);
     tosResetProcessApi(true);
 }
 
@@ -1674,10 +1626,7 @@ int main(void)
     caseFailedCarrierReplaced();
     caseDownstreamFinishRejectsWrongLine();
     casePacketWorkerStopSettlesOwnerState();
-    caseDestroyRejectsUndrainedFinalizedPacketState();
-    caseDestroyRejectsFinalizedChainWithoutPacketLines();
-    caseWorkerStopRejectsFinalizedOutOfRangeWorker();
-    caseFinalizedStreamOnlyPacketGeometryAborts();
+    casePacketLifecycleInvariants();
     caseRefusedHandoffAborts();
     caseHeartbeatTimerStartFailure();
 

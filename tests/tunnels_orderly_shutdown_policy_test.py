@@ -206,14 +206,12 @@ RETRYABLE_LOCAL = [
 #   (relative path, function, expected startupFailureRecord count, description)
 
 MAIN_THREAD_STARTUP = [
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorPrepareRuntime", 11,
+    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorPrepareRuntime", 10,
      "prepare-time validation and materialization"),
     ("tunnels/AuthenticationServer/instance/start.c", "authenticationserverTunnelOnStart", 3,
      "save, measurement and session expiry timer creation on the main thread"),
     ("tunnels/SpeedTestClient/instance/start.c", "speedtestclientTunnelOnStart", 1,
      "startup message allocation"),
-    ("tunnels/TesterClient/instance/prepare.c", "testerclientTunnelOnPrepare", 2,
-     "prepare-time validation"),
     ("ww/managers/socket_manager.c", "listenTcpSinglePort", 1,
      "main-thread listener publication"),
     ("ww/managers/socket_manager.c", "installPendingIptablesRules", 7,

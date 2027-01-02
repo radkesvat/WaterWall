@@ -48,20 +48,7 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
         return;
     }
 
-#ifdef DEBUG
-    lineRef(packet_line);
-#endif
-
     lineDeliverPayload(packet_line, tunnelNextUpstreamPayload, t, buf);
-
-#ifdef DEBUG
-    if (! lineIsAlive(packet_line))
-    {
-        LOGF("ConnectionToPackets: packet line died during runtime, packet tunnel contract was violated");
-        abortProgramNow(1);
-    }
-    lineUnref(packet_line);
-#endif
 }
 
 static void ctpEmitPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)

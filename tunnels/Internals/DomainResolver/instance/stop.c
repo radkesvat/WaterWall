@@ -13,10 +13,10 @@ void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 
 void domainresolverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    assert(currentThreadOwnsWorker(wid));
+    workerRequireOwner(wid);
     // The chain owns the packet line and need not send Finish at Stop.
     // An unused slot or one already released by Finish is idle.
-    line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), wid);
+    line_t *packet = tunnelchainCheckedPacketLine(tunnelGetChain(t), wid, kPacketLineOptional);
     if (packet)
     {
         domainresolver_lstate_t *ls = lineGetState(packet, t);

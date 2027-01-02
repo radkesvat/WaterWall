@@ -329,6 +329,7 @@ static sbuf_t *published_packet;
 static input_result_t receiveAnchorPacket(tunnel_t *t, line_t *line, input_t *input)
 {
     require(t == observed_tunnel && line == observed_line, "device publication selected the wrong target");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "device publication retained the packet line");
     require(! inputStream(input) && inputHasItem(input) && ! inputIsRetry(input),
             "a device packet became a stream fragment or a retry");
     sbuf_t *packet = inputTake(input);

@@ -2,7 +2,8 @@
 """Keep tunnel flow and retirement on the public dispatch helpers.
 
 Scan tunnel C and C++ sources and headers for callback reads, direct
-dispatch, neighbor pointers used as owners and access to private dispatch slots.
+dispatch, neighbor pointers used as owners, chain destruction and access
+to private dispatch slots or line lifetime counters.
 Track raw callback registrations in tunnels, the network core and the socket manager.
 Also check runtime and fixture sources for obsolete hook fields and flow APIs.
 The lexical scanner ignores comments and literals. CTest runs this check
@@ -36,7 +37,7 @@ OBSOLETE_API = (
 )
 CALLBACK_NAME = rf"fn(?:Init|Est|Payload|Finish|PacketPause|PacketResume)[UD]|onLineCleanup|{PROGRESS_HOOK}"
 DISPATCH_NAME = (
-    r"tunnelDispatchFlow|lineRegisterParticipant|lineCheckout|slot_storage|"
+    r"tunnelDispatchFlow|tunnelchainDestroy|lineRegisterParticipant|lineCheckout|slot_storage|"
     r"lineSlotPhase|lineHasNormalSlot|lineRouteOffset|lineSlotMetadataEnd|lineDispatchSlotOffset|lineStateOffset|"
     r"kLineSlot(?:Fresh|Active|Retiring|Deferred|Transparent|Retired)|"
     r"line_(?:route|dispatch)_slot_[st]|dispatchSlot|bindDispatchSlot|resetDispatchSlot|resetIdlePacketSlot|"
@@ -54,6 +55,7 @@ DISPATCH_NAME = (
     r"dispatch(?:RunCallback|RunProgress|WakeProgress|RefreshProgress|CancelProgress|ReleaseInput|RevokeSlot)"
 )
 DISPATCH_MEMBER = (
+    r"packet_lines|lifetime_holds|allocation_refs|"
     r"participant_count|slot_count|slot_bytes|backlog_count|pending_init|default_budget|blocked_inputs|"
     r"ready_receivers|progress_(?:slots|link|ready)|feedback_waiters|close_item|dispatch_link|dispatch_queue"
 )
@@ -585,6 +587,15 @@ def check_examples():
         ("list_empty(&line->feedback_waiters);", [(1, "feedback_waiters")]),
         ("list_del(&l->dispatch_link); l->dispatch_queue = NULL;", [(1, "dispatch_link"), (1, "dispatch_queue")]),
         ("tunnelBypassLine(t, packet); lineReleaseUnregistered(unpublished);", []),
+        ("if (l->is_packet_line && tunnelchainIsWorkerPacketLine(chain, l)) return;", []),
+        ("lineRef(l); lineUnref(l); unsigned lifetime_holds = 0, allocation_refs = 0;", []),
+        ("tunnelchainDestroy(tunnelGetChain(t));", [(1, "tunnelchainDestroy")]),
+        ("save(&tunnelchainDestroy);", [(1, "tunnelchainDestroy")]),
+        ("return chain->packet_lines[wid];", [(1, "packet_lines")]),
+        ("return tunnelchainCheckedPacketLine(chain, wid, kPacketLineOptional);", []),
+        ("l-> /* private */\n lifetime_holds = 0;", [(2, "lifetime_holds")]),
+        ("atomicLoadU32Relaxed(&(*l).allocation_refs);", [(1, "allocation_refs")]),
+        ('log("tunnelchainDestroy(chain)"); /* l->lifetime_holds */ // l->allocation_refs', []),
         ("lineRegisterCreator(l, t); lineTunnelIsAttached(l, t);", []),
         ("lineGetState(l, t); lineHasParticipants(l); tunnelIsEnabledForLine(t, l);", []),
         ("size_t slot_count = 2;", []),
@@ -675,7 +686,11 @@ def check_examples():
             (f"void {field}(void); {field}(); t->onRetryUpstream = {field};", []),
             (f'log("hooks->{field}"); /* self->flow[true].{field} = handler; */', []),
         ])
-    for tunnel, cases in ((True, examples + shared), (False, shared)):
+    core = [
+        ("line->lifetime_holds = 0; atomicLoadU32Relaxed(&line->allocation_refs);", []),
+        ("chain->packet_lines[wid] = NULL; tunnelchainDestroy(chain);", []),
+    ]
+    for tunnel, cases in ((True, examples + shared), (False, core + shared)):
         for source, expected in cases:
             found = list(violations(source, tunnel=tunnel))
             if found != expected:

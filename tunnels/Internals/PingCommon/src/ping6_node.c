@@ -11,8 +11,8 @@ static void ping6ValidatePacketLine(tunnel_t *t, line_t *l)
 {
     ping6_node_state_t *state = tunnelGetState(t);
 
-    if (UNLIKELY(! lineIsAlive(l) || ! lineIsOnCurrentWorker(l) ||
-                 ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l) || state->tracker == NULL || ! state->started))
+    if (UNLIKELY(! lineIsOnCurrentWorker(l) || ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l) ||
+                 state->tracker == NULL || ! state->started))
     {
         LOGF("%s: invalid worker packet-line callback", tunnelGetNode(t)->type);
         abortProgramNow(1);

@@ -64,8 +64,8 @@ static const uint32_t kTesterServerPacketIpv4TransportChunkSizes[kTesterServerCh
 
 enum
 {
-    // TesterClient sends a sequence for each worker, with flow IDs 0 through 253.
-    kTesterServerFlowCount                   = 254,
+    // TesterClient sends one sequence per worker, using the worker ID as its flow ID.
+    kTesterServerFlowCount                   = MAX_ORDINARY_WORKERS,
     kTesterServerResponseBatch               = 64,
     kTesterServerPacketIpv4RequestSourcePort = 40123,
     kTesterServerPacketIpv4RequestDestPort   = 40234,
@@ -962,12 +962,7 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
                 return;
             }
 
-            sbuf_t *buf = bufferqueuePopFront(&ls->response_queue);
-            if (! lineCallWithRefWithBuf(l, tunnelPrevDownstreamPayload, t, buf))
-            {
-                LOGF("TesterServer: packet line died during packet-mode response send");
-                abortProgramNow(1);
-            }
+            tunnelPrevDownstreamPayload(t, l, bufferqueuePopFront(&ls->response_queue));
         }
         testerserverPacketSettled(t, l);
         return;

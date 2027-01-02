@@ -131,6 +131,7 @@ static void settle(worker_t *worker, bool cancel)
 
 static input_result_t packetOutput(tunnel_t *t, line_t *line, input_t *input)
 {
+    twfRequireEqualU32(twfLineRefCount(line), 1, "CTP retained the packet line during output");
     sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(sbufGetLength(buf) == expected_output_length, "packet output changed length");

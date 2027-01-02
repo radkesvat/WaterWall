@@ -55,7 +55,7 @@ void junkdatagramsenderLinestateInitialize(junkdatagramsender_lstate_t *ls, cons
 void junkdatagramsenderLinestateDestroy(junkdatagramsender_lstate_t *ls);
 bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction);
 bool junkdatagramsenderIsWorkerPacketLine(tunnel_t *t, line_t *l);
-void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l);
+bool junkdatagramsenderFinishPacketLine(tunnel_t *t, line_t *l);
 
 static inline bool junkdatagramsenderGenerationEnabled(const junkdatagramsender_tstate_t *ts)
 {

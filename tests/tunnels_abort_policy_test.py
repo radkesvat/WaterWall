@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 178
+EXPECTED_TOTAL_ABORTS = 174
 
 
 # ---------------------------------------------------------------------------
@@ -176,10 +176,6 @@ MANIFEST = [
      "helper/line-state invariant: AuthClient protocol worker not 0"),
     ("tunnels/AuthenticationClient/common/users_api.c", "authenticationclientAssertProfileEmpty", 1, "LOGF",
      "helper/line-state invariant: AuthClient users_api profile contract"),
-    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickFlushQueuedPackets", 1, "LOGF",
-     "helper/line-state invariant: IpManipulator trick packet line died 1"),
-    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickUpstreamPayload", 1, "LOGF",
-     "helper/line-state invariant: IpManipulator trick packet line died 2"),
     ("tunnels/Internals/MuxCommon/src/mux_child_flow.c", "muxHoldRemove", 1, "LOGF",
      "shared helper invariant: Mux local hold registry count integrity"),
     ("tunnels/Internals/MuxCommon/src/mux_wire.c", "muxRequirePadding", 1, "LOGF",
@@ -200,18 +196,10 @@ MANIFEST = [
      "helper/line-state invariant: PacketGenerator helpers default enum"),
     ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorResolveSourceAddress", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers computed index range"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorSendReadyPackets", 1, "LOGF",
-     "helper/line-state invariant: PacketGenerator helpers packet line died 1"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorStartWorker", 1, "LOGF",
-     "helper/line-state invariant: PacketGenerator helpers packet line died 2"),
-    ("tunnels/PacketsToConnection/common/netif.c", "ptcEmitPacketBufferAdmitted", 1, "LOGF",
-     "helper/line-state invariant: PacketsToConn admitted packet publication line died"),
     ("tunnels/SoftIpLimiter/common/helpers.c", "softiplimiterTableAdmit", 1, "LOGF",
      "runtime identity invariant: expired admission generations must never be reused"),
     ("tunnels/TcpUdpListener/common/helpers.c", "tcpudplistenerValidateSource", 1, "LOGF",
      "helper/line-state invariant: TcpUdpListener helpers protocol flags"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask", 2, "LOGF",
-     "helper/line-state invariant: TesterServer helpers packet line died and zero writable capacity"),
     ("tunnels/UdpConnector/common/line_state.c", "udpconnectorRemoveLineIdle", 1, "LOGF",
      "helper/line-state invariant: UdpConnector removes the published idle item"),
     ("tunnels/UdpConnector/instance/stop.c", "udpconnectorTunnelOnWorkerStop", 1, "LOGF",
@@ -220,8 +208,6 @@ MANIFEST = [
      "shutdown invariant: UdpConnector destroy requires empty worker inventories"),
     ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartOnWorker0", 1, "LOGF",
      "worker-task invariant: AuthClient start worker 0"),
-    ("tunnels/TesterClient/instance/start.c", "testerclientStartLine", 1, "LOGF",
-     "worker-task invariant: TesterClient start packet line died"),
     ("tunnels/Internals/KcpCommon/src/session.c", "sendRecord", 1, "LOGF",
      "session output invariant: KCP refused a validated record"),
     ("tunnels/Internals/KcpCommon/src/session.c", "kcpSessionCreate", 1, "LOGF",
@@ -250,15 +236,10 @@ MANIFEST = [
      "tester invariant: TesterClient Finish on a persistent packet line"),
     ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload", 4, "LOGF",
      "tester invariant: TesterServer impossible payload-generator states"),
+    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask", 1, "LOGF",
+     "tester invariant: TesterServer zero writable large-buffer capacity"),
     ("tunnels/TesterServer/upstream/fin.c", "testerserverTunnelUpstreamFinish", 1, "LOGF",
      "tester invariant: TesterServer Finish on a persistent packet line"),
-    # ------------------------------------------------------------------
-    # Worker-dispatch packet-line invariant outside tunnels/. A persistent
-    # worker packet line is process-lifetime state, so its death during chain
-    # initialization invalidates the assumptions orderly teardown relies on.
-    # ------------------------------------------------------------------
-    ("ww/net/packet_tunnel.c", "packettunnelInitOnWorker", 1, "LOGF",
-     "worker-task invariant: persistent packet line died during packet Init"),
     # ------------------------------------------------------------------
     # Cleanup-run Category-D classifications. These branches either prevent
     # an immediate invalid dereference/rewire or reject a lifetime violation
@@ -296,6 +277,8 @@ MANIFEST = [
      "runtime ownership invariant: device writer channel generation close"),
     ("ww/instance/application_shutdown.c", "applicationShutdownAdvancePhase", 1, "LOGF",
      "shutdown ordering invariant: ordinary phase advance cannot skip ownership barriers"),
+    ("ww/instance/worker.c", "workerRequireOwner", 1, "LOGF",
+     "worker-local cleanup requires the specified worker's registered thread"),
     ("ww/instance/worker_messages.c", "runTimedTask", 1, "LOGF",
      "runtime queue invariant: timed worker-message owner detachment"),
     ("ww/managers/signal_manager.c", "windowsHandlerGateLeave", 1, "printError",
@@ -317,9 +300,17 @@ MANIFEST = [
     ("ww/net/line.h", "lineRef", 1, "printError",
      "runtime line-lifetime invariant: checked reference after logical death"),
     ("ww/net/line.c", "lineReleaseUnregistered", 1, "LOGF",
-     "only an unregistered, unattached line with its sole initial hold permits raw release"),
-    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorPublish", 3, "LOGF",
-     "runtime packet-line invariant: lifecycle-anchor publication must keep the worker packet line alive"),
+     "raw release requires an unpublished non-packet line with its sole initial hold and no participants"),
+    ("ww/net/chain.c", "tunnelchainCheckedPacketLine", 2, "LOGF",
+     "packet-line lookup requires a finalized worker slot and the chain's own packet line when configured"),
+    ("ww/net/chain.c", "destroyPacketLines", 1, "LOGF",
+     "packet-line teardown requires only the chain's hold and reference and no pending dispatch work"),
+    ("ww/net/chain.c", "tunnelchainDestroy", 1, "LOGF",
+     "chain teardown requires all checked-out lines to have returned to their pool family"),
+    ("ww/net/packet_tunnel.c", "packettunnelVerifyStateDrained", 1, "LOGF",
+     "worker Stop must clear the entire packet slot before exclusive destruction"),
+    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorPublish", 1, "LOGF",
+     "lifecycle-anchor publication requires the exact worker packet line and a bound target"),
     ("ww/net/pipe_tunnel.c", "pipeRefund", 1, "LOGF",
      "runtime accounting invariant: a pipe cannot return more than its outstanding window charge"),
     ("ww/net/pipe_tunnel.c", "pipePairRef", 1, "LOGF",

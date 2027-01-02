@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 bool junkdatagramsenderSelectTransport(tunnel_t *t, line_t *l)
 {
     const junkdatagramsender_tstate_t *ts = tunnelGetState(t);
@@ -164,17 +162,16 @@ bool junkdatagramsenderIsWorkerPacketLine(tunnel_t *t, line_t *l)
     return tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l);
 }
 
-void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l)
+bool junkdatagramsenderFinishPacketLine(tunnel_t *t, line_t *l)
 {
-    if (UNLIKELY(! junkdatagramsenderIsWorkerPacketLine(t, l) || ! lineIsOnCurrentWorker(l)))
-    {
-        LOGF("JunkDatagramSender: packet Finish ran outside the exact owner packet line");
-        abortProgramNow(1);
-    }
+    if (! junkdatagramsenderIsWorkerPacketLine(t, l))
+        return false;
+    workerRequireOwner(lineGetWID(l));
 
     /* A packet line survives Finish, so close publication before forwarding it. */
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
     ls->publication_open            = false;
+    return true;
 }
 
 /* Called within the current line's admitted batch. */

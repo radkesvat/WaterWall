@@ -188,6 +188,9 @@ bool currentThreadIsWorker(void);
  */
 bool currentThreadOwnsWorker(wid_t wid);
 
+/** Require the current thread to own this worker before accessing its local state. */
+void workerRequireOwner(wid_t wid);
+
 /**
  * @brief Diagnostic integer conversion for worker IDs, rendering kInvalidWID as -1.
  *

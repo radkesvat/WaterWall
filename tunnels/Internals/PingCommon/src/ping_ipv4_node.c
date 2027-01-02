@@ -14,8 +14,7 @@ typedef struct ping_ipv4_node_state_s
 static bool pingipv4Transform(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream)
 {
     const char *name = tunnelGetNode(t)->type;
-    if (UNLIKELY(! lineIsAlive(l) || ! lineIsOnCurrentWorker(l) ||
-                 ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l)))
+    if (UNLIKELY(! lineIsOnCurrentWorker(l) || ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l)))
     {
         LOGF("%s: invalid worker packet-line callback", name);
         abortProgramNow(1);

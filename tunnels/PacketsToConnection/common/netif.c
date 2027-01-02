@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static void  ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3);
 static err_t ptcCreateTcpListener(interface_route_context_t *route_ctx);
 static err_t ptcCreateUdpListener(interface_route_context_t *route_ctx);
@@ -29,31 +27,12 @@ static void ptcEmitPacketCleanup(void *arg1, void *arg2, void *arg3, worker_mess
     sbufDestroy(arg2);
 }
 
-static void ptcEmitPacketBufferAdmitted(tunnel_t *t, line_t *packet_line, sbuf_t *buf)
-{
-#ifdef DEBUG
-    lineRef(packet_line);
-#endif
-
-    tunnelPrevDownstreamPayload(t, packet_line, buf);
-
-#ifdef DEBUG
-    if (! lineIsAlive(packet_line))
-    {
-        LOGF("PacketsToConnection: packet line died during runtime, packet tunnel contract was violated");
-        abortProgramNow(1);
-    }
-
-    lineUnref(packet_line);
-#endif
-}
-
 static void ptcPublishOutput(tunnel_t *t, line_t *packet_line, sbuf_t *buf, ptc_output_record_t *record)
 {
     if (record != NULL && ! ptcPacketEpochValid(t, buf, true, record->epoch))
         lineReuseBuffer(packet_line, buf);
     else
-        lineDeliverPayload(packet_line, ptcEmitPacketBufferAdmitted, t, buf);
+        lineDeliverPayload(packet_line, tunnelPrevDownstreamPayload, t, buf);
     memoryFree(record);
 }
 
@@ -426,7 +405,7 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     }
     if (packettunnelCanEnqueueDownstreamInline(t, packet_line))
     {
-        ptcEmitPacketBufferAdmitted(t, packet_line, buf);
+        tunnelPrevDownstreamPayload(t, packet_line, buf);
         return ERR_OK;
     }
 

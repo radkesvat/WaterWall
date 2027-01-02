@@ -25,17 +25,12 @@ static void packettunnelInitOnWorker(void *worker, void *arg1, void *arg2, void 
     if (accepting && ! atomicLoadExplicit(accepting, memory_order_acquire))
         return;
 
-    line_t *line = tunnelchainGetWorkerPacketLine(origin->chain, owner->wid);
+    line_t *line = tunnelchainCheckedPacketLine(origin->chain, owner->wid, kPacketLineRequired);
     assert(lineIsOnCurrentWorker(line));
-    const LineTaskFnNoBuf init =
-        (origin->node->flags & kNodeFlagHandlesPacketHeadInit) != 0 ? tunnelUpstreamInit : tunnelNextUpstreamInit;
-    if (UNLIKELY(! lineCallWithRef(line, init, origin)))
-    {
-        LOGF("Packet line died during Init from node \"%s\" on worker %u",
-             configPolicyDiagnostic(origin->node->name != NULL ? origin->node->name : origin->node->type),
-             (unsigned int) owner->wid);
-        abortProgramNow(1);
-    }
+    if (origin->node->flags & kNodeFlagHandlesPacketHeadInit)
+        tunnelUpstreamInit(origin, line);
+    else
+        tunnelNextUpstreamInit(origin, line);
 }
 
 bool packettunnelQueueInit(tunnel_t *origin, const atomic_bool *accepting)
@@ -58,6 +53,32 @@ bool packettunnelQueueInit(tunnel_t *origin, const atomic_bool *accepting)
         }
     }
     return true;
+}
+
+void packettunnelVerifyStateDrained(tunnel_t *self, packet_line_requirement_t requirement)
+{
+    const tunnel_chain_t *chain = tunnelGetChain(self);
+    if (! chain || ! chain->finalized)
+        return;
+
+    // Stop clears the entire aligned slot. An unused slot starts zeroed.
+    const uint32_t size = tunnelGetLineStateSize(self);
+    for (wid_t wid = 0; wid < chain->workers_count; ++wid)
+    {
+        line_t *line = tunnelchainCheckedPacketLine(chain, wid, requirement);
+        if (! line)
+            continue;
+
+        const uint8_t *state = lineGetState(line, self);
+        for (uint32_t i = 0; i < size; ++i)
+        {
+            if (UNLIKELY(state[i] != 0))
+            {
+                LOGF("%s: packet state on worker %d was not drained", tunnelGetNode(self)->type, workerWIDForLog(wid));
+                abortProgramNow(1);
+            }
+        }
+    }
 }
 
 bool packettunnelTrustedChecksumPairEligible(const tunnel_t *source, const tunnel_t *consumer)
@@ -231,28 +252,13 @@ bool packettunnelLifecycleAnchorBind(tunnel_t *t)
 void packettunnelLifecycleAnchorPublish(tunnel_t *t, line_t *packet_line, sbuf_t *buf)
 {
     packet_lifecycle_anchor_t *anchor = packettunnelGetLifecycleAnchor(t);
-    if (UNLIKELY(packet_line == NULL || ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet_line) ||
+    if (UNLIKELY(! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet_line) ||
                  anchor->publication_tunnel == NULL || anchor->publication_callback == NULL))
     {
         LOGF("%s: invalid packet-lifecycle anchor publication", anchor->name);
         abortProgramNow(1);
     }
-    if (UNLIKELY(! lineIsAlive(packet_line)))
-    {
-        LOGF("%s: packet line was already dead during runtime", anchor->name);
-        abortProgramNow(1);
-    }
-
-    lineRef(packet_line);
-
     lineDeliverPayload(packet_line, anchor->publication_callback, anchor->publication_tunnel, buf);
-
-    if (! lineIsAlive(packet_line))
-    {
-        LOGF("%s: packet line died during runtime", anchor->name);
-        abortProgramNow(1);
-    }
-    lineUnref(packet_line);
 }
 
 bool packettunnelTakeChecksumRequest(sbuf_t *buf)

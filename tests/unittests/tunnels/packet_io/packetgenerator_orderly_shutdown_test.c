@@ -212,6 +212,7 @@ static unsigned g_feedback_count;
 
 static input_result_t finishSenderDuringPayload(tunnel_t *next, line_t *l, input_t *input)
 {
+    twfRequireEqualU32(twfLineRefCount(l), 1, "PacketGenerator retained the line during synchronous delivery");
     sbuf_t *buf = inputTake(input);
     twfRecordNextPayload(next, l, buf);
     for (unsigned i = 0; i < g_feedback_count; ++i)
