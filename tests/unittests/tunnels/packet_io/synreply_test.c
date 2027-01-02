@@ -266,9 +266,9 @@ static void setupChain(const char *settings)
     require(fixture.node.required_padding_left == 0 && fixture.node.layer_group == kNodeLayer3 &&
                 fixture.node.layer_group_prev_node == kNodeLayer3 && fixture.node.layer_group_next_node == kNodeLayer3,
             "SynReply advertised the wrong middle-node metadata");
-    fixture.prev     = packettunnelCreate(&fixture.head, 0, 0);
+    fixture.prev     = packettunnelCreate(&fixture.head, 0);
     fixture.synreply = fixture.node.createHandle(&fixture.node);
-    fixture.next     = packettunnelCreate(&fixture.tail, 0, 0);
+    fixture.next     = packettunnelCreate(&fixture.tail, 0);
     require(fixture.prev && fixture.synreply && fixture.next, "packet tunnel construction failed");
 
     fixture.prev->fnPayloadD = fixture.next->fnPayloadU = recordPayload;

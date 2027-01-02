@@ -93,7 +93,7 @@ static void startupModeCase(const char *value, bool upstream, const char *peer_t
     node_t    node      = {.node_settings_json = settings, .hash_next = upstream ? 1 : 0};
     node_t    peer_node = {.type = (char *) peer_type};
     tunnel_t *device    = tundeviceTunnelCreate(&node);
-    tunnel_t *peer      = packettunnelCreate(&peer_node, 0, 0);
+    tunnel_t *peer      = packettunnelCreate(&peer_node, 0);
     require(device != NULL && peer != NULL, "cannot create startup mode topology");
     if (upstream)
         tunnelBind(device, peer);

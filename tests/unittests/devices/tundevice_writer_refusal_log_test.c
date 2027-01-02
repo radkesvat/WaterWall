@@ -216,7 +216,7 @@ int main(void)
     setNetworkLogger(logger);
 
     node_t    node   = {.type = (char *) "TunDevice"};
-    tunnel_t *tunnel = packettunnelCreate(&node, sizeof(tundevice_tstate_t), 0);
+    tunnel_t *tunnel = packettunnelCreate(&node, sizeof(tundevice_tstate_t));
     tunnel_t *peer   = tunnelCreate(NULL, 0, 0);
     require(tunnel != NULL && peer != NULL, "failed to allocate tunnel wrapper fixture");
     peer->fnPayloadD = receiveFromDevice;

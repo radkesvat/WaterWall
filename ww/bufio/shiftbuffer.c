@@ -510,6 +510,58 @@ void sbufSpliceClosePipe(sbuf_t *buf)
     sbufSpliceSetMetadata(buf, (splice_buffer_metadata_t) {.pipefd = {-1, -1}});
 }
 
+#if WW_HAVE_SPLICE
+/* The inventory owns this optional sink from startup through the last
+ * worker's teardown. Refusal affects only the current discard. */
+static int spliceDiscardSink(void)
+{
+    const sbuf_splice_inventory_t *inventory = GSTATE.splice_inventory;
+    return inventory != NULL ? inventory->discard_fd : -1;
+}
+#endif
+
+void sbufDiscardRange(sbuf_t *source, size_t bytes)
+{
+    assert(bytes <= sbufGetLength(source));
+    const size_t prefix = min(bytes, sbufGetResidentPrefixLength(source));
+    sbufShiftRight(source, prefix);
+    bytes -= prefix;
+    if (! bytes)
+        return;
+#if WW_HAVE_SPLICE
+    const int fd   = sbufSpliceMetadata(source).pipefd[0];
+    int       sink = spliceDiscardSink();
+    uint8_t   scratch[4096];
+    while (bytes)
+    {
+        const ssize_t n = sink >= 0 ? splice(fd, NULL, sink, NULL, bytes, SPLICE_F_NONBLOCK)
+                                    : read(fd, scratch, min(bytes, sizeof(scratch)));
+        if (n > 0)
+        {
+            sbufSpliceConsumeBody(source, (size_t) n);
+            bytes -= (size_t) n;
+            continue;
+        }
+        const int error = n < 0 ? errno : 0;
+        if (error == EINTR)
+            continue;
+        if (sink >= 0 && (error == EAGAIN || error == ENOMEM || error == EINVAL || error == ENOSYS ||
+                          error == EOPNOTSUPP || error == EPERM))
+        {
+            sink = -1;
+            continue;
+        }
+        /* Recycling can drain to EAGAIN. A range must already exist in full. */
+        LOGF(
+            "sbufDiscardRange: incomplete discard (remaining=%zu, result=%lld, errno=%d)", bytes, (long long) n, error);
+        abortProgramNow(1);
+    }
+#else
+    LOGF("sbufDiscardRange: pipe source on unsupported build");
+    abortProgramNow(1);
+#endif
+}
+
 void sbufSpliceDiscard(sbuf_t *buf)
 {
     assert(sbufIsSplice(buf));
@@ -523,21 +575,19 @@ void sbufSpliceDiscard(sbuf_t *buf)
     splice_buffer_metadata_t metadata = sbufSpliceMetadata(buf);
     if (metadata.pipefd[0] >= 0)
     {
-        const sbuf_splice_inventory_t *inventory  = GSTATE.splice_inventory;
-        const int                      discard_fd = inventory != NULL ? inventory->discard_fd : -1;
-        bool                           use_splice = discard_fd >= 0;
-        uint8_t                        scratch[1024];
+        int     sink = spliceDiscardSink();
+        uint8_t scratch[1024];
         for (;;)
         {
             ssize_t consumed;
-            if (use_splice)
+            if (sink >= 0)
             {
-                consumed = splice(metadata.pipefd[0], NULL, discard_fd, NULL, SPLICE_PAYLOAD_LIMIT, SPLICE_F_NONBLOCK);
+                consumed = splice(metadata.pipefd[0], NULL, sink, NULL, SPLICE_PAYLOAD_LIMIT, SPLICE_F_NONBLOCK);
                 if (consumed < 0 && errno != EINTR && errno != EAGAIN)
                 {
                     /* A refused splice must not retire a readable pipe. Fall
                      * back for this discard without changing the shared sink. */
-                    use_splice = false;
+                    sink = -1;
                     continue;
                 }
             }

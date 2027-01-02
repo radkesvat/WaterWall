@@ -1,11 +1,11 @@
 /*
  * Covers: muxcommon wire.
- * Cases: testEveryHeaderFlag, testControlAndClientSequences, testCompleteFrameParsing,
+ * Cases: testEveryHeaderFlag, testControlAndClientSequences, testHeaderPeekBoundaries,
  * testSpliceMuxPaths, testBatchFallbackEquality, testBatchWithRetainedIncoming,
  * testEncodedLengthBoundaries, testQueuedSbufCharge, Credit Mux prefaces, controls, frame grammar and packed retention
  * CTest: waterwall.muxcommon_wire_unit
- * Organization: Frame parsing, encoding and retained accounting share the same buffer/stream fixture and
- * allocation oracle. Node-specific lifecycle cases are in separate client/server suites.
+ * Codec tests use complete wire spans. The real carrier tests in mux_parent_output_cases.h and
+ * muxcommon_credit_parent_test.c cover fragmented reads, incomplete frames and splice transfers.
  */
 #include "MuxCommon/mux_limits.h"
 #include "fixtures/protocols/splice_source.h"
@@ -319,70 +319,6 @@ static void testControlAndClientSequences(buffer_pool_t *pool)
     bufferpoolReuseBuffer(pool, open_close);
 }
 
-static void pushBytes(buffer_pool_t *pool, splice_stream_t *stream, const uint8_t *bytes, uint32_t length)
-{
-    sbuf_t *chunk = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
-    sbufSetLength(chunk, length);
-    memoryCopy(sbufGetMutablePtr(chunk), bytes, length);
-    splicestreamPush(stream, chunk);
-}
-
-static sbuf_t *capturedBody(splice_stream_t *stream, const mux_frame_t *frame, bool prefer_splice)
-{
-    if (prefer_splice)
-        return splicestreamMoveFrame(stream, bufferpoolGetSpliceBuffer(stream->pool), frame->length);
-    sbuf_t *dest = bufferpoolGetBestFit(stream->pool, frame->length, bufferpoolGetLargeBufferPadding(stream->pool));
-    splicestreamMoveFrameToOrdinary(stream, dest, frame->length);
-    return dest;
-}
-
-static void testCompleteFrameParsing(buffer_pool_t *pool)
-{
-    const uint8_t payload[] = {0x10, 0x20, 0x30, 0x40};
-    uint8_t       wire[kMuxFrameLength + ARRAY_SIZE(payload)];
-    mux_wire_header_t wire_header;
-    muxSetMuxFrameHeader(&wire_header, ARRAY_SIZE(payload), kTestCid, kMuxFlagData);
-    memoryCopy(wire, &wire_header, kMuxFrameLength);
-    memoryCopy(wire + kMuxFrameLength, payload, ARRAY_SIZE(payload));
-
-    splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
-    mux_frame_t      decoded;
-
-    pushBytes(pool, stream, wire, kMuxFrameLength - 1U);
-    require(muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekNeedMore,
-            "an incomplete header was consumed");
-    require(splicestreamLength(stream) == kMuxFrameLength - 1U, "incomplete header changed stream length");
-
-    pushBytes(pool, stream, wire + kMuxFrameLength - 1U, 3U);
-    require(muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady,
-            "complete header waited for its body");
-    require(splicestreamLength(stream) == kMuxFrameLength + 2U, "incomplete payload changed stream length");
-
-    pushBytes(pool, stream, wire + kMuxFrameLength + 2U, 2U);
-    sbuf_t *complete = (muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady
-                            ? capturedBody(stream, &decoded, false)
-                            : NULL);
-    require(complete != NULL, "a complete fragmented frame was not returned");
-    require(splicestreamLength(stream) == 0, "complete frame was not consumed exactly");
-    require(decoded.length == ARRAY_SIZE(payload), "decoded frame length is wrong");
-    require(decoded.flags == kMuxFlagData, "decoded frame flag is wrong");
-    require(decoded.cid == kTestCid, "decoded frame cid is wrong");
-    require(sbufGetLength(complete) == sizeof(payload), "returned wire frame has the wrong length");
-    bufferpoolReuseBuffer(pool, complete);
-    splicestreamDestroy(stream);
-
-    stream = splicestreamCreate(pool, kMuxFrameLength);
-    muxSetMuxFrameHeader(&wire_header, 0, kTestCid, kMuxFlagFlowPause);
-    pushBytes(pool, stream, (const uint8_t *) &wire_header, kMuxFrameLength);
-    complete = (muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady
-                    ? capturedBody(stream, &decoded, false)
-                    : NULL);
-    require(complete != NULL, "an exact zero-length frame was not returned");
-    require(decoded.length == 0 && decoded.flags == kMuxFlagFlowPause, "zero-length frame decoded incorrectly");
-    bufferpoolReuseBuffer(pool, complete);
-    splicestreamDestroy(stream);
-}
-
 static void captureFrame(void *context, sbuf_t *frame)
 {
     discard bufferqueuePushBack(context, frame);
@@ -462,58 +398,8 @@ static void testSpliceMuxPaths(buffer_pool_t *pool)
                 "batch lost bytes or retained queue charge");
         bufferqueueDestroy(&output);
     }
-
-    {
-        sbuf_t *retained = sbufEnsureOrdinary(pool, makeSplicePattern(pool, 31));
-        require((retained->flags & kSbufFlagSplice) == 0 && sbufGetLength(retained) == 31,
-                "paused Mux retention kept a private pipe");
-        for (uint32_t i = 0; i < 31; ++i)
-            require(((const uint8_t *) sbufGetRawPtr(retained))[i] == patternByte(i),
-                    "paused Mux retention changed payload bytes");
-        bufferpoolReuseBuffer(pool, retained);
-    }
-
-    {
-        sbuf_t *wire = makeSplicePattern(pool, 41);
-        muxMakeMuxFrame(wire, kTestCid, kMuxFlagData);
-
-        splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
-        splicestreamPush(stream, wire);
-
-        mux_frame_t frame;
-        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady && frame.length == 41 &&
-                    frame.cid == kTestCid,
-                "could not peek splice-backed Mux frame");
-        sbuf_t *forward = capturedBody(stream, &frame, true);
-        require(forward == wire && (forward->flags & kSbufFlagSplice) != 0,
-                "immediate Mux extraction did not preserve a representable pipe body");
-        requireSpliceBody(pool, forward, 41, "immediate splice-backed Mux extraction changed payload bytes");
-        splicestreamDestroy(stream);
-    }
-
-    {
-        sbuf_t *wire = makeSplicePattern(pool, 53);
-        muxMakeMuxFrame(wire, kTestCid, kMuxFlagData);
-
-        splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
-        splicestreamPush(stream, wire);
-
-        mux_frame_t frame;
-        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady,
-                "could not peek queued splice-backed Mux frame");
-        sbuf_t *queued = capturedBody(stream, &frame, false);
-        require((queued->flags & kSbufFlagSplice) == 0, "queued Mux frame extraction retained a private pipe");
-        require(sbufGetLength(queued) == 53, "queued splice-backed Mux frame has the wrong payload length");
-        for (uint32_t i = 0; i < 53; ++i)
-            require(((const uint8_t *) sbufGetRawPtr(queued))[i] == patternByte(i),
-                    "queued splice-backed Mux frame changed payload bytes");
-        bufferpoolReuseBuffer(pool, queued);
-        splicestreamDestroy(stream);
-    }
 }
-#endif
 
-#if WW_HAVE_SPLICE
 static void testBatchFallbackEquality(void)
 {
     // A destination pool with insufficient splice headroom must select complete
@@ -555,27 +441,28 @@ static void testBatchWithRetainedIncoming(buffer_pool_t *pool)
         tryMakeLargeSplicePattern(pool, kMuxMaxDataFrameLength + 1U, "Mux batch with independent incoming retention");
     if (input == NULL)
         return;
-    test_pool_t      retained = testPoolCreateWithSizes(4096, 4096, 32);
-    splice_stream_t *incoming = splicestreamCreate(retained.pool, 0);
-    sbuf_t          *retained_input;
+    buffer_queue_t incoming;
+    bufferqueueInitEmpty(&incoming);
+    sbuf_t *retained_input;
     /* Earlier cases deliberately retire a pipe. Exhaust actual checkouts,
      * including lazy growth, rather than assuming the lifetime quota is live. */
     while ((retained_input = tryMakeSplicePattern(pool, 1)) != NULL)
-        require(splicestreamPush(incoming, retained_input), "incoming fixture refused");
-    require(splicestreamLength(incoming) > 0, "incoming fixture retained no pipe payload");
-    const size_t        before = splicestreamCharge(incoming);
-    buffer_queue_t      output;
+        discard bufferqueuePushBack(&incoming, retained_input);
+    require(bufferqueueGetLength(&incoming) > 0, "incoming fixture retained no pipe payload");
+    const size_t   before = bufferqueueGetCharge(&incoming);
+    buffer_queue_t output;
     bufferqueueInitEmpty(&output);
     require(captureBatch(pool, input, true, &output, SIZE_MAX), "incoming retention blocked independent output batch");
-    require(splicestreamCharge(incoming) == before, "output batch changed incoming ownership");
+    require(bufferqueueGetCharge(&incoming) == before, "output batch changed incoming ownership");
     c_foreach(entry, ww_sbuffer_queue_t, output.q)
         require(! sbufIsSplice(*entry.ref), "exhausted inventory did not select complete ordinary output");
     while (bufferqueueGetEntryCount(&output) != 0)
         bufferpoolReuseBuffer(pool, bufferqueuePopFront(&output));
     require(bufferqueueGetCharge(&output) == 0, "batch drain retained charge");
     bufferqueueDestroy(&output);
-    splicestreamDestroy(incoming);
-    testPoolDestroy(&retained);
+    while (bufferqueueGetEntryCount(&incoming))
+        requireSpliceBody(pool, bufferqueuePopFront(&incoming), 1, "output batch changed retained input");
+    bufferqueueDestroy(&incoming);
 }
 #endif
 
@@ -782,17 +669,31 @@ static void testEncodingAndOwnership(buffer_pool_t *pool)
 
 static void testPausedRetentionStorage(buffer_pool_t *pool)
 {
-    const uint32_t lengths[] = {0, 1, 4097, kMuxMaxDataFrameLength, bufferpoolGetMediumBufferSize(pool) + 1};
+    const uint32_t lengths[] = {0,
+                                1,
+                                1024,
+                                4097,
+                                bufferpoolGetMediumBufferSize(pool) / 2,
+                                bufferpoolGetMediumBufferSize(pool) + 1,
+                                32768,
+                                32769,
+                                131071,
+                                131072,
+                                131073,
+                                600 * 1024,
+                                kMuxMaxDataFrameLength,
+                                UINT16_MAX};
     for (size_t i = 0; i < ARRAY_SIZE(lengths); ++i)
     {
-        sbuf_t         *input             = makePayload(pool, lengths[i]);
-        const size_t    original_capacity = sbufGetTotalCapacityNoPadding(input);
-        sbuf_t        *retained     = muxPrepareQueuedPayload(pool, input);
-        const uint32_t expected = lengths[i] <= bufferpoolGetSmallBufferSize(pool) ? bufferpoolGetSmallBufferSize(pool)
-                                  : lengths[i] <= bufferpoolGetMediumBufferSize(pool)
-                                      ? bufferpoolGetMediumBufferSize(pool)
-                                      : original_capacity;
-        require(sbufGetTotalCapacityNoPadding(retained) == expected, "paused retention selected the wrong pooled tier");
+        // Whole carrier reads can leave a short body in a much larger allocation.
+        sbuf_t *input = makePayload(pool, max(lengths[i], bufferpoolGetLargeBufferSize(pool)));
+        sbufSetLength(input, lengths[i]);
+        buffer_pool_fit_t fit;
+        require(bufferpoolQueryBestFit(pool, lengths[i], bufferpoolGetLargeBufferPadding(pool), &fit),
+                "invalid test geometry");
+        sbuf_t *retained = muxPrepareQueuedPayload(pool, input);
+        require(sbufGetTotalCapacityNoPadding(retained) == fit.payload_capacity,
+                "paused retention selected the wrong pooled tier");
         require(sbufGetLength(retained) == lengths[i], "paused retention changed the payload length");
         require(sbufGetHeadroom(retained) >= bufferpoolGetLargeBufferPadding(pool),
                 "paused retention lost onward padding");
@@ -805,101 +706,25 @@ static void testPausedRetentionStorage(buffer_pool_t *pool)
     }
 }
 
-static void testQueuedFrameExtraction(buffer_pool_t *pool)
-{
-    const uint32_t lengths[] = {0,
-                                1,
-                                1024,
-                                4097,
-                                bufferpoolGetMediumBufferSize(pool) / 2,
-                                32768,
-                                32769,
-                                131071,
-                                131072,
-                                131073,
-                                600 * 1024,
-                                kMuxMaxDataFrameLength,
-                                UINT16_MAX};
-    for (size_t i = 0; i < ARRAY_SIZE(lengths); ++i)
-        for (unsigned int fragmented = 0; fragmented < 2; ++fragmented)
-        {
-
-            splice_stream_t  *stream = splicestreamCreate(pool, kMuxFrameLength);
-            const uint32_t    length = lengths[i];
-            sbuf_t           *input  = makePayload(pool, length);
-            mux_wire_header_t wire;
-            muxSetMuxFrameHeader(&wire, (mux_length_t) length, kTestCid, kMuxFlagData);
-            sbufShiftLeft(input, kMuxFrameLength);
-            memoryCopy(sbufGetMutablePtr(input), &wire, kMuxFrameLength);
-            if (fragmented)
-            {
-                sbuf_t *head = bufferpoolGetSmallBuffer(pool);
-                // Split even the empty DATA frame's header across stream chunks.
-                sbufSetLength(head, 3);
-                memoryCopy(sbufGetMutablePtr(head), sbufGetRawPtr(input), 3);
-                sbufShiftRight(input, 3);
-                splicestreamPush(stream, head);
-            }
-            splicestreamPush(stream, input);
-            mux_frame_t frame;
-            require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady &&
-                        frame.length == length && frame.cid == kTestCid &&
-                        splicestreamLength(stream) == length + kMuxFrameLength,
-                    "frame peek consumed bytes or decoded the wrong header");
-            sbuf_t *read = capturedBody(stream, &frame, false);
-            require(sbufGetLength(read) == length && (splicestreamLength(stream) == 0),
-                    "queued frame extraction changed wire length");
-            require(sbufGetHeadroom(read) >= bufferpoolGetLargeBufferPadding(pool),
-                    "queued frame extraction consumed onward padding");
-            buffer_pool_fit_t fit;
-            require(bufferpoolQueryBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool), &fit),
-                    "invalid test geometry");
-            const uint32_t expected = fit.payload_capacity;
-            require(sbufGetTotalCapacityNoPadding(read) == expected,
-                    "queued frame did not select final pooled storage");
-            for (uint32_t j = 0; j < length; ++j)
-                require(((const uint8_t *) sbufGetRawPtr(read))[j] == patternByte(j),
-                        "queued frame changed payload bytes");
-            bufferpoolReuseBuffer(pool, read);
-            splicestreamDestroy(stream);
-        }
-
-    splice_stream_t  *stream = splicestreamCreate(pool, kMuxFrameLength);
-    sbuf_t           *input  = bufferpoolGetMediumBuffer(pool);
-    mux_frame_t       frame;
-    mux_wire_header_t wire;
-    muxSetMuxFrameHeader(&wire, 4097, kTestCid, kMuxFlagData);
-    sbufSetLength(input, 4097 + kMuxFrameLength);
-    memoryCopy(sbufGetMutablePtr(input), &wire, kMuxFrameLength);
-    splicestreamPush(stream, input);
-    require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady,
-            "could not peek an already suitable whole frame");
-    sbuf_t *read = capturedBody(stream, &frame, false);
-    require(sbufGetLength(read) == 4097, "queued whole medium frame has wrong length");
-    bufferpoolReuseBuffer(pool, read);
-    splicestreamDestroy(stream);
-}
-
 static void testQueueCapacityCharge(buffer_pool_t *pool)
 {
     sbuf_t *ordinary = makePayload(pool, 3);
-    require(sbufGetQueueCharge(ordinary) == sbufGetAllocationCharge(ordinary), "ordinary allocation charge changed");
+    const size_t ordinary_charge = sbufGetQueueCharge(ordinary);
+    require(ordinary_charge == sbufGetAllocationCharge(ordinary), "ordinary allocation charge changed");
     bufferpoolReuseBuffer(pool, ordinary);
     size_t     charge        = 123;
     const bool representable = sbufTryComputeQueueCharge(UINT32_MAX, &charge);
     require(representable == (SIZE_MAX > UINT32_MAX), "queue charge overflow was not checked on this word size");
     if (! representable)
         require(charge == 123, "refused charge changed output");
-    splice_stream_t *stream = splicestreamCreate(pool, 0);
-    require(splicestreamPush(stream, makePayload(pool, 1)), "arithmetic stream setup failed");
     buffer_budget_t receive;
     bufferbudgetInit(&receive, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     require(bufferbudgetTryAcquire(&receive, (buffer_budget_cost_t) {.charge = SIZE_MAX}) &&
-                ! bufferbudgetTryAcquire(&receive, (buffer_budget_cost_t) {.charge = splicestreamCharge(stream)}) &&
+                ! bufferbudgetTryAcquire(&receive, (buffer_budget_cost_t) {.charge = ordinary_charge}) &&
                 bufferbudgetGetUsage(&receive).charge == SIZE_MAX,
             "combined charge overflow wrapped under unlimited policy");
     bufferbudgetReleaseCharge(&receive, SIZE_MAX);
-    splicestreamDestroy(stream);
+
 #if WW_HAVE_SPLICE
     sbuf_t    *small    = makeSplicePattern(pool, 32);
     sbuf_t    *large    = makeSplicePattern(pool, 32);
@@ -955,7 +780,7 @@ static void testRetainedOutputAccounting(buffer_pool_t *pool)
 #endif
 }
 
-static void testHeaderPeekBoundaries(buffer_pool_t *pool)
+static void testHeaderPeekBoundaries(void)
 {
     const uint32_t lengths[] = {0,
                                 1,
@@ -966,32 +791,18 @@ static void testHeaderPeekBoundaries(buffer_pool_t *pool)
                                 kMuxMaxDataFrameLength,
                                 kMuxMaxDataFrameLength + 1,
                                 0xffffff};
+    mux_frame_t    frame;
+    require(muxInspectHeader(NULL, &frame) == kMuxPeekNeedMore, "incomplete header was decoded");
     for (size_t i = 0; i < ARRAY_SIZE(lengths); ++i)
-        for (uint32_t split = 1; split < kMuxFrameLength; ++split)
-        {
-            uint32_t         length = lengths[i];
-            const uint8_t    wire[] = {(uint8_t) (length >> 16),
-                                       (uint8_t) (length >> 8),
-                                       (uint8_t) length,
-                                       kMuxFlagData,
-                                       0x12,
-                                       0x34,
-                                       0x56,
-                                       0x78};
-            splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
-            pushBytes(pool, stream, wire, split);
-            mux_frame_t frame;
-            require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekNeedMore,
-                    "partial header was decoded");
-            pushBytes(pool, stream, wire + split, kMuxFrameLength - split);
-            const mux_peek_result_t expected = length > kMuxMaxDataFrameLength ? kMuxPeekInvalidLength : kMuxPeekReady;
-            for (unsigned peek = 0; peek < 4; ++peek)
-                require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == expected &&
-                            frame.length == length && frame.cid == kTestCid &&
-                            splicestreamLength(stream) == kMuxFrameLength,
-                        "repeated peek truncated length, consumed bytes, or waited for forbidden body");
-            splicestreamDestroy(stream);
-        }
+    {
+        const uint32_t length = lengths[i];
+        const uint8_t  wire[] = {
+            (uint8_t) (length >> 16), (uint8_t) (length >> 8), (uint8_t) length, kMuxFlagData, 0x12, 0x34, 0x56, 0x78};
+        const mux_peek_result_t expected = length > kMuxMaxDataFrameLength ? kMuxPeekInvalidLength : kMuxPeekReady;
+        require(muxInspectHeader(wire, &frame) == expected && frame.length == length && frame.cid == kTestCid &&
+                    frame.flags == kMuxFlagData,
+                "header inspection truncated the length or waited for a forbidden body");
+    }
 }
 
 #if WW_HAVE_SPLICE
@@ -1069,69 +880,6 @@ static void testMaximumSpliceWrapper(buffer_pool_t *pool)
             requireSpliceBody(pool, encoded, lengths[i], "maximum fitting splice body changed");
         }
 }
-
-/* Removing the first header leaves a partial source page. Even a 1 MiB
- * destination runs out of pipe slots before all 1 MiB body bytes fit. */
-static void testMaximumMixedFrame(buffer_pool_t *pool, bool mixed)
-{
-    test_pool_t    sources  = testPoolCreateWithSizes(LARGE_BUFFER_SIZE_RAM_LOW, MEDIUM_BUFFER_SIZE_RAM_LOW, 32);
-    const uint32_t length   = kMuxMaxDataFrameLength;
-    uint8_t       *wire     = memoryAllocate(length + kMuxFrameLength + 3U);
-    const uint8_t  header[] = {0x10, 0, 0, kMuxFlagData, 0x12, 0x34, 0x56, 0x78};
-    memoryCopy(wire, header, sizeof(header));
-    for (uint32_t i = 0; i < length; ++i)
-        wire[kMuxFrameLength + i] = patternByte(i);
-    memoryCopy(wire + kMuxFrameLength + length, header, 3);
-
-    splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
-    for (uint32_t offset = 0, chunk = 0; offset < length + kMuxFrameLength + 3U; ++chunk)
-    {
-        uint32_t count = min(65536U, length + kMuxFrameLength + 3U - offset);
-        if (mixed && chunk % 3U == 1)
-            pushBytes(pool, stream, wire + offset, count);
-        else
-        {
-            const uint32_t prefix = mixed && chunk != 0 ? min(5U, count) : 0;
-            sbuf_t        *input  = bufferpoolGetSpliceBuffer(sources.pool);
-            require(input != NULL, "cannot allocate mixed-frame source");
-            const splice_buffer_metadata_t metadata = sbufSpliceMetadata(input);
-            const int                      capacity = fcntl(metadata.pipefd[0], F_GETPIPE_SZ);
-            require(capacity > 0, "cannot query mixed-frame source capacity");
-            count            = min(count, (uint32_t) capacity);
-            uint32_t written = prefix;
-            while (written < count)
-            {
-                ssize_t n = write(metadata.pipefd[1], wire + offset + written, count - written);
-                if (n < 0 && errno == EINTR)
-                    continue;
-                require(n > 0, "real mixed-frame source write failed");
-                written += (uint32_t) n;
-            }
-            input->capacity = input->initial_headroom + count - prefix;
-            sbufSetLength(input, count - prefix);
-            sbufShiftLeft(input, prefix);
-            memoryCopy(sbufGetMutablePtr(input), wire + offset, prefix);
-            require(splicestreamPush(stream, input), "mixed-frame stream push failed");
-        }
-        offset += count;
-    }
-    mux_frame_t frame;
-    require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady && frame.length == length,
-            "maximum mixed frame not ready");
-    sbuf_t *body = capturedBody(stream, &frame, true);
-    require((body->flags & kSbufFlagSplice) == 0 && sbufGetLength(body) == length &&
-                sbufGetHeadroom(body) >= bufferpoolGetLargeBufferPadding(pool),
-            "maximum slot-pressure fallback lost ordinary storage, length or padding");
-    for (uint32_t i = 0; i < length; ++i)
-        require(sbufGetMutablePtr(body)[i] == patternByte(i), "maximum mixed-frame fallback corrupted bytes");
-    require(splicestreamLength(stream) == 3 &&
-                muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekNeedMore,
-            "maximum mixed extraction consumed the next partial header");
-    bufferpoolReuseBuffer(pool, body);
-    splicestreamDestroy(stream);
-    memoryFree(wire);
-    testPoolDestroy(&sources);
-}
 #endif
 
 int main(void)
@@ -1143,13 +891,11 @@ int main(void)
     testRetainedCandidatePreparation(test_pool.pool);
     testRetainedOutputAccounting(test_pool.pool);
     testPausedRetentionStorage(test_pool.pool);
-    testQueuedFrameExtraction(test_pool.pool);
     testEveryHeaderFlag();
     testControlAndClientSequences(test_pool.pool);
-    testCompleteFrameParsing(test_pool.pool);
-    testCreditPreface(test_pool.pool);
+    testCreditPreface();
     testCreditGrammar();
-    testCreditRelease(test_pool.pool);
+    testCreditRelease();
     testPackedFragments(test_pool.pool);
     testPackedFirstFrame(test_pool.pool);
     testPackedSparseQueues(test_pool.pool);
@@ -1157,12 +903,10 @@ int main(void)
     testPackedSplice(test_pool.pool);
     testLargeMaterialization(test_pool.pool);
     testMaximumSpliceWrapper(test_pool.pool);
-    testMaximumMixedFrame(test_pool.pool, false);
-    testMaximumMixedFrame(test_pool.pool, true);
     testSpliceMuxPaths(test_pool.pool);
     testBatchWithRetainedIncoming(test_pool.pool);
 #endif
-    testHeaderPeekBoundaries(test_pool.pool);
+    testHeaderPeekBoundaries();
     testEncodedLengthBoundaries();
     testQueuedSbufCharge(test_pool.pool);
     testEncodingAndOwnership(test_pool.pool);
@@ -1184,12 +928,7 @@ int main(void)
     testPoolDestroy(&test_pool);
 
     test_pool = testPoolCreateWithSizes(LARGE_BUFFER_SIZE_RAM_LOW, MEDIUM_BUFFER_SIZE_RAM_LOW, 32);
-#if WW_HAVE_SPLICE
-    testMaximumMixedFrame(test_pool.pool, false);
-    testMaximumMixedFrame(test_pool.pool, true);
-#endif
     testPausedRetentionStorage(test_pool.pool);
-    testQueuedFrameExtraction(test_pool.pool);
     testPoolDestroy(&test_pool);
 #if WW_HAVE_SPLICE
     /* Zero headroom is a separate, fully torn-down inventory geometry. */

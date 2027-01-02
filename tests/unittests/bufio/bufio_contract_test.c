@@ -9,7 +9,7 @@
  * remaining cases
  * CTest: waterwall.bufio_contract_no_splice_unit; waterwall.bufio_contract_unit
  * Organization: Buffer flags, exact reads, views and materialization use the same deterministic pool
- * fixture and ownership observations. Splice-stream geometry has its own suite.
+ * fixture and ownership observations. Range operations share the syscall probes.
  */
 #include "wwapi.h"
 
@@ -54,8 +54,6 @@ static_assert(_Generic(&sbufWriteBuf, void (*)(sbuf_t *, const sbuf_t *, size_t)
               "byte copy must accept a const source");
 static_assert(_Generic(&bufferstreamGetHeadLength, size_t (*)(const buffer_stream_t *): true, default: false),
               "stream head length must retain size_t width");
-static_assert(_Generic(&bufferreaderHeadLength, size_t (*)(const buffer_reader_t *): true, default: false),
-              "reader head length must retain size_t width");
 
 enum
 {
@@ -1830,17 +1828,10 @@ static void testTryEnsureOrdinaryRefusalPreservesSource(void)
 }
 #endif
 
-#include "splice_stream_cases.h"
-
-/* Frame-reader cases reuse the stream source and byte-check fixtures. */
-#include "splice_frame_reader_cases.h"
-
-/* Uses the preceding splice source and syscall-probe fixtures. */
-#include "buffer_reader_storage_cases.h"
-
-/* Staged-reader cases share the preceding storage inputs and payload checks. */
-#include "buffer_reader_cases.h"
 #include "buffer_stream_accessor_cases.h"
+#include "splice_range_cases.h"
+
+/* Headroom repair uses the range probes. */
 #include "sbuf_left_capacity_cases.h"
 
 /* Context payload ownership must be cleared in both Debug and NDEBUG builds,
@@ -1903,8 +1894,7 @@ int main(void)
     testTryEnsureOrdinaryRefusalPreservesSource();
     testSpliceMaterializationClearsPacketIntent();
 #endif
-    testSpliceStreamContracts();
-    testBufferReaderContracts();
+    testSpliceRangeContracts();
     testSbufLeftCapacityContracts();
     testMoveExactBytesTo();
     testMoveExactPreflight(true);
@@ -1936,7 +1926,6 @@ int main(void)
     testInvalidViewsAbort(pool);
 
     testUnifiedPush();
-    testSpliceFrameReader();
     testCoalescingOneByteFragmentsAndDequeBack();
     testCoalescingCopyAndInputBoundaries();
     testCoalescingConsumedTailAndFitPolicy();

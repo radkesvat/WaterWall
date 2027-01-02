@@ -134,7 +134,7 @@ static int caseNormalDefaultDownstreamInit(void)
 
 static int casePacketLifecycleAnchorFinish(bool upstream)
 {
-    tunnel_t *anchor = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
+    tunnel_t *anchor = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t));
     if (anchor == NULL ||
         ! packettunnelConfigureLifecycleAnchor(
             anchor, "PacketAnchorTest", tunnelDefaultUpstreamPayload, kPacketLifecycleAnchorPublishUpstream))

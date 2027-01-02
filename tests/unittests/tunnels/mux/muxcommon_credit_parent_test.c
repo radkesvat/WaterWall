@@ -12,8 +12,8 @@
 #include "MuxCommon/credit/parent.h"
 #include "MuxCommon/credit/wire.h"
 #include "MuxCommon/mux_limits.h"
-#include "mux_capture.h"
 
+#include "bufio/buffer_stream.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
@@ -51,7 +51,7 @@ typedef struct
     mux_credit_parent_t *credit;
     mux_credit_params_t  local;
     mux_parent_output_t  output;
-    splice_stream_t     *capture;
+    buffer_stream_t      capture;
     buffer_budget_t      inbound;
     mux_pressure_t       pressure;
     node_t               node;
@@ -108,7 +108,8 @@ static input_result_t captureCarrier(tunnel_t *t, line_t *parent, input_t *input
     twfRequire(t == f.carrier && parent == f.parent &&
                    (! tunnelConsumerPaused(f.mux, f.parent, true) || tunnelInputReleasing(t, parent, true)),
                "carrier callback ignored transport pressure or used a different line");
-    twfRequire(splicestreamPush(f.capture, buf), "capture refused outgoing wire bytes");
+    // The mock peer needs only bytes. Keep real carrier input in WW.
+    bufferstreamPush(&f.capture, sbufEnsureOrdinary(f.env.pool, buf));
     if (f.hold_after_write)
     {
         f.hold_after_write = false;
@@ -139,33 +140,43 @@ static void produce(mux_cid_t cid, uint32_t bytes)
     muxCreditSend(f.credit, cid, buf);
 }
 
+static mux_frame_t capturedHeader(void)
+{
+    uint8_t header[kMuxFrameLength];
+    twfRequire(bufferstreamGetLength(&f.capture) >= sizeof(header), "missing output header");
+    bufferstreamCopyBytesAt(&f.capture, 0, header, sizeof(header));
+    mux_frame_t frame;
+    twfRequire(muxInspectHeader(header, &frame) == kMuxPeekReady && muxCreditFrameValid(&frame),
+               "malformed output frame");
+    return frame;
+}
+
 static void expectFrame(mux_cid_t cid, uint8_t flag, uint32_t value)
 {
-    mux_frame_t frame;
-    twfRequire(muxInspectHeader(splicestreamPeekHeader(f.capture), &frame) == kMuxPeekReady &&
-                   muxCreditFrameValid(&frame),
-               "missing or malformed output frame");
+    const mux_frame_t frame = capturedHeader();
     twfRequireEqualU32(frame.cid, cid, "carrier output reached the wrong CID");
     twfRequireEqualU32(frame.flags, flag, "frame order changed");
-    if (flag != kMuxFlagData)
+    const size_t size = kMuxFrameLength + frame.length;
+    twfRequire(bufferstreamGetLength(&f.capture) >= size, "carrier received a partial frame");
+    sbuf_t        *wire = bufferstreamReadExact(&f.capture, size);
+    const uint8_t *body = sbufGetRawPtr(wire) + kMuxFrameLength;
+    if (flag == kMuxFlagRelease)
+        twfRequire(muxDecodeRelease(body) == value, "incorrect cumulative offset");
+    else if (flag == kMuxFlagData)
     {
-        uint64_t released = 0;
-        twfRequire(capturedControl(f.capture, &frame, &released) && released == value,
-                   "incomplete control or incorrect cumulative offset");
-        return;
+        twfRequireEqualU32(frame.length, value, "DATA split at the wrong offset");
+        for (uint32_t i = 0; i < frame.length; ++i)
+            twfRequire(body[i] == pattern(cid, f.observed[cid] + i), "corrupted or repeated DATA");
+        f.observed[cid] += frame.length;
     }
-    twfRequireEqualU32(frame.length, value, "DATA split at the wrong offset");
-    twfRequire(splicestreamBodyBytes(f.capture) >= value, "carrier received a partial DATA frame");
-    sbuf_t *body = splicestreamMoveFrame(f.capture, NULL, value);
-    for (uint32_t i = 0; i < value; ++i)
-        twfRequire(sbufGetRawPtr(body)[i] == pattern(cid, f.observed[cid] + i), "corrupted or repeated DATA");
-    f.observed[cid] += value;
-    bufferpoolReuseBuffer(f.env.pool, body);
+    else
+        twfRequire(value == 0, "unexpected control value");
+    bufferpoolReuseBuffer(f.env.pool, wire);
 }
 
 static void expectQuiet(void)
 {
-    twfRequire(splicestreamLength(f.capture) == 0, "unexpected wire bytes");
+    twfRequire(bufferstreamIsEmpty(&f.capture), "unexpected wire bytes");
 }
 
 static input_result_t sink(tunnel_t *t, line_t *child, input_t *incoming)
@@ -318,8 +329,7 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     f.parent = lineCreateForTunnel(f.mux, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.parent), IP_PROTO_TCP);
     tunnelNextUpstreamInit(f.mux, f.parent);
-    f.capture = splicestreamCreate(f.env.pool, kMuxFrameLength);
-    twfRequire(f.capture, "mux fixture stream allocation failed");
+    bufferstreamInitEmpty(&f.capture, f.env.pool, 0);
     f.output = (mux_parent_output_t) {.owner = f.mux, .carrier = f.parent, .upstream = true};
     bufferbudgetInit(&f.inbound, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     const mux_credit_config_t config = {
@@ -341,10 +351,12 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     f.credit = muxCreditCreate(f.mux, f.parent, &config);
     twfRequire(f.credit != NULL, "engine refused local geometry");
     muxCreditStart(f.credit);
-    twfRequire(capturedPreface(f.capture, &f.local) == kMuxPeekReady && muxCreditValidate(&f.local) &&
-                   f.local.slots == kLocalSlots && ! muxCreditReady(f.credit),
+    twfRequire(bufferstreamGetLength(&f.capture) == kMuxCreditPrefaceLength, "wrong initial offer size");
+    sbuf_t *offer = bufferstreamFullRead(&f.capture);
+    twfRequire(muxInspectCreditPreface(sbufGetRawPtr(offer), sbufGetLength(offer), &f.local) == kMuxPeekReady &&
+                   muxCreditValidate(&f.local) && f.local.slots == kLocalSlots && ! muxCreditReady(f.credit),
                "missing initial offer or premature readiness");
-    expectQuiet();
+    bufferpoolReuseBuffer(f.env.pool, offer);
 }
 
 static void setupWithWindow(bool adaptive)
@@ -406,7 +418,7 @@ static void teardown(void)
     twfDrainWorkerDispatch(&f.env.worker);
     twfRequire(! f.worker.parents && ! f.worker.due_head && ! f.worker.due_tail && ! f.worker.timer,
                "engine left a worker callback armed");
-    splicestreamDestroy(f.capture);
+    bufferstreamDestroy(&f.capture);
     twfChainDestroy(f.mux->chain);
     tunnelDestroy(f.carrier);
     tunnelDestroy(f.mux);
@@ -478,9 +490,22 @@ static void testProtectedOpenings(void)
 }
 
 #if WW_HAVE_SPLICE
+static sbuf_t *makeSplitSplice(const uint8_t *bytes, uint32_t length, uint16_t prefix)
+{
+    const uint32_t body = length - prefix;
+    sbuf_t        *buf  = twfTrackAcquired(testSpliceSourceBuffer(kPadding, body));
+    twfRequire(write(sbufSpliceMetadata(buf).pipefd[1], bytes + prefix, body) == body,
+               "could not populate the private input pipe");
+    buf->capacity = buf->initial_headroom + body;
+    sbufSetLength(buf, body);
+    memoryCopy(sbufShiftLeft(buf, prefix), bytes, prefix);
+    return buf;
+}
+
 static void testSplitSplice(void)
 {
     setup();
+    f.mux->chain->supports_splice = true;
     negotiate(1);
     attach(1);
     produce(1, kWindow - 11);
@@ -492,18 +517,19 @@ static void testSplitSplice(void)
     uint8_t bytes[4096];
     for (size_t i = 0; i < sizeof(bytes); ++i)
         bytes[i] = pattern(1, f.sent[1] + i);
-    const uint32_t body = sizeof(bytes) - 3;
-    sbuf_t        *buf  = testSpliceSourceBuffer(kPadding, body);
-    twfRequire(write(sbufSpliceMetadata(buf).pipefd[1], bytes + 3, body) == body,
-               "could not populate the private input pipe");
-    buf->capacity = buf->initial_headroom + body;
-    sbufSetLength(buf, body);
-    memoryCopy(sbufShiftLeft(buf, 3), bytes, 3);
-    muxCreditSend(f.credit, 1, buf);
+    muxCreditSend(f.credit, 1, makeSplitSplice(bytes, sizeof(bytes), 3));
     expectFrame(1, kMuxFlagData, 11);
     localFinish(1);
     expectQuiet();
-    receiveFrame(1, kMuxFlagRelease, kWindow);
+    // The exact credit needed for the suffix is 0x0ff5. Its two nonzero
+    // bytes straddle the resident prefix and the private pipe.
+    uint8_t release[kMuxReleaseLength];
+    muxEncodeRelease(release, sizeof(bytes) - 11);
+    sbuf_t *control = makeSplitSplice(release, sizeof(release), sizeof(release) - 1);
+    muxMakeMuxFrame(control, 1, kMuxFlagRelease);
+    tunnelPrevDownstreamPayload(f.carrier, f.parent, control);
+    twfRequire(! tunnelInputBytes(f.mux, f.parent, false) && ! muxCreditAssemblyCharge(f.credit),
+               "mixed RELEASE retained input after restoring credit");
     expectFrame(1, kMuxFlagData, sizeof(bytes) - 11);
     completeClose(1);
     teardown();
@@ -596,11 +622,10 @@ static void expectDataBytes(mux_cid_t cid, uint32_t bytes)
 {
     while (bytes)
     {
-        if (! splicestreamLength(f.capture))
+        if (bufferstreamIsEmpty(&f.capture))
             advanceClock(0); // A bounded pump must schedule its own next turn.
-        mux_frame_t frame;
-        twfRequire(muxInspectHeader(splicestreamPeekHeader(f.capture), &frame) == kMuxPeekReady && frame.length &&
-                       frame.length <= bytes,
+        const mux_frame_t frame = capturedHeader();
+        twfRequire(frame.length && frame.length <= bytes,
                    "sender stopped short of its window or exceeded the expected credit");
         expectFrame(cid, kMuxFlagData, frame.length);
         bytes -= frame.length;
@@ -614,7 +639,7 @@ static void testFixedWindow(void)
     negotiateWindow(1, 16 * kWindow);
     app_state_t *app = attach(1);
     produce(1, 6 * kWindow + 1);
-    twfRequire(tunnelConsumerPaused(f.owner, f.app[app->cid], true) && splicestreamLength(f.capture) < 3 * kWindow,
+    twfRequire(tunnelConsumerPaused(f.owner, f.app[app->cid], true) && bufferstreamGetLength(&f.capture) < 3 * kWindow,
                "an inline pump ignored its byte budget or released an unsent suffix");
     twfRequire(muxParentOutputBusy(&f.output), "a direct Ping could overtake a deferred credit pump");
     expectFrame(1, kMuxFlagOpen, 0);
@@ -831,9 +856,7 @@ static void testReentrantProgress(void)
     twfRequire(f.delivered == 50, "blocked reverse traffic stopped local delivery");
     tunnelReleaseInput(f.carrier, f.parent, true);
     muxCreditPump(f.credit);
-    mux_frame_t next;
-    twfRequire(muxInspectHeader(splicestreamPeekHeader(f.capture), &next) == kMuxPeekReady,
-               "transport Resume stranded feedback");
+    const mux_frame_t next = capturedHeader();
     if (next.flags == kMuxFlagFlowResume)
         expectFrame(1, kMuxFlagFlowResume, 0);
     expectFrame(1, kMuxFlagRelease, 50);
@@ -1033,8 +1056,7 @@ static void testInputAtPumpLimit(void)
     {
         kTail = kMuxFrameLength + kMuxReleaseLength
     };
-    const unsigned splits[] = {kMuxFrameLength - 1, kMuxFrameLength, kTail - 1, kTail};
-    for (size_t i = 0; i < ARRAY_SIZE(splits); ++i)
+    for (unsigned split = kMuxFrameLength - 1; split <= kTail; ++split)
     {
         setup();
         negotiate(1);
@@ -1045,7 +1067,6 @@ static void testInputAtPumpLimit(void)
 
         // Only a complete Release can make progress without another read.
         mux_wire_header_t header;
-        const unsigned    split = splits[i];
         uint8_t           tail[kTail];
         muxSetMuxFrameHeader(&header, kMuxReleaseLength, 1, kMuxFlagRelease);
         memoryCopy(tail, &header, kMuxFrameLength);
@@ -1068,7 +1089,7 @@ static void testInputAtPumpLimit(void)
 
         // A nonempty DATA header commits its length once, with or without
         // a byte ready for the next turn. No body can bypass the quantum.
-        const bool with_body = i % 2;
+        const bool with_body = split % 2;
         muxSetMuxFrameHeader(&header, 1, 1, kMuxFlagData);
         memoryCopy(tail, &header, kMuxFrameLength);
         tail[kMuxFrameLength] = 0x7b;

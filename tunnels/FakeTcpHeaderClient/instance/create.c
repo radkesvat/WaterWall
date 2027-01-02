@@ -26,8 +26,7 @@ tunnel_t *faketcpheaderclientCreate(node_t *node)
     /* At most 1024 ports, with sequence, ACK, and flag-position slots as needed.
      * Only required blocks are reserved, sharing the tunnel allocation/lifetime. */
     const size_t state_count = faketcpheaderWireStateCount(&wire);
-    tunnel_t    *t =
-        packettunnelCreate(node, sizeof(faketcpheaderclient_tstate_t) + state_count * sizeof(atomic_u32_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(faketcpheaderclient_tstate_t) + state_count * sizeof(atomic_u32_t));
     if (t == NULL)
     {
         return NULL;

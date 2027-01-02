@@ -31,7 +31,7 @@ static void tundevicePublishEgressPinIfNeeded(tundevice_tstate_t *state)
 
 tunnel_t *tundeviceTunnelCreate(node_t *node)
 {
-    tunnel_t *t = packettunnelCreate(node, sizeof(tundevice_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(tundevice_tstate_t));
     if (! t)
     {
         return NULL;

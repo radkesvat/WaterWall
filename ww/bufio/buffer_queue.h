@@ -239,11 +239,6 @@ bool bufferqueueTryRebindBudget(buffer_queue_t *self, buffer_budget_t *destinati
 /** Requires a bound queue and an empty reservation. Moves accounting to the
  * active owner without releasing usage or allocating; empty pop stays empty. */
 sbuf_t *bufferqueuePopFrontReserved(buffer_queue_t *self, buffer_budget_reservation_t *reservation);
-/** Requires the same budget and reservation cost matching the actual buffer.
- * Reserve destination storage before transferring; failure preserves both owners.
- * Reconcile any consumption before calling. Success clears the reservation. */
-bool bufferqueueTryPushBackReserved(buffer_queue_t *self, sbuf_t **buf, buffer_budget_reservation_t *reservation);
-bool bufferqueueTryPushFrontReserved(buffer_queue_t *self, sbuf_t **buf, buffer_budget_reservation_t *reservation);
 /** Move whole queues by assignment, then InitEmpty the relinquished source.
  * The destination must own no storage; destroy an empty destination first.
  * The budget pointer and cached totals travel together, without re-admission. */

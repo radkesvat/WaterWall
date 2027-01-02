@@ -225,7 +225,7 @@ static bool rawsocketLoadKernelQueueSettings(rawsocket_tstate_t *state, const cJ
 
 tunnel_t *rawsocketCreate(node_t *node)
 {
-    tunnel_t *t = packettunnelCreate(node, sizeof(rawsocket_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(rawsocket_tstate_t));
     if (! t)
     {
         return NULL;

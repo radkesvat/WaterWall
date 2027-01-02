@@ -10,14 +10,13 @@
 #include "tunnel.h"
 
 /**
- * @brief Create a packet tunnel with standard lifecycle pass-through routines and mandatory payload overrides.
+ * @brief Create a packet tunnel with zero line state, lifecycle pass-through and mandatory payload overrides.
  *
  * @param node Owner node.
  * @param tstate_size Tunnel-local state size.
- * @param lstate_size Must be zero for packet tunnels.
- * @return tunnel_t* Created packet tunnel.
+ * @return The packet tunnel, or NULL if the state size cannot be represented.
  */
-tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size);
+tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size);
 
 /* During preparation, queue one upstream Init per worker for this L3 path.
  * The optional flag belongs to the origin and stays live through delivery

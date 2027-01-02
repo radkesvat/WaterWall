@@ -70,7 +70,7 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
 
 static tunnel_t *createPacketTransform(void)
 {
-    tunnel_t *t = packettunnelCreate(NULL, sizeof(ipmanipulator_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(NULL, sizeof(ipmanipulator_tstate_t));
     require(t != NULL, "failed to allocate test tunnel");
 
     t->fnPayloadU                                       = ipmanipulatorUpstreamPayload;

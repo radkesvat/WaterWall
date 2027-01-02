@@ -88,8 +88,12 @@ _Static_assert(_Generic(&wwLwipBridgeCancelCredit, void (*)(ww_lwip_bridge_credi
                "wwapi.h must expose TCP bridge credit and stream writes");
 _Static_assert(_Generic(&closeDrainIsActive, bool (*)(const close_drain_t *): 1, default: 0),
                "wwapi.h must expose close drains");
-_Static_assert(_Generic(&bufferreaderTakeBody, sbuf_t *(*) (buffer_reader_t *, uint32_t): 1, default: 0),
-               "wwapi.h must expose staged buffer reading");
+_Static_assert(_Generic(&bufferqueueConsumeFrontPrefix, void (*)(buffer_queue_t *, size_t): 1, default: 0),
+               "wwapi.h must expose partial consumption of ordinary queued buffers");
+_Static_assert(_Generic(&sbufDiscardRange, void (*)(sbuf_t *, size_t): 1, default: 0),
+               "wwapi.h must expose exact range discard");
+_Static_assert(_Generic(&packettunnelCreate, tunnel_t *(*) (node_t *, size_t): 1, default: 0),
+               "packet tunnels reserve only tunnel state");
 _Static_assert(_Generic(&ratebucketInit, void (*)(rate_bucket_t *, uint64_t): 1, default: 0),
                "wwapi.h must expose rate buckets");
 _Static_assert(_Generic(&packetAffinityCreate, packet_affinity_t *(*) (tunnel_t *, LineTaskFnWithBuf): 1, default: 0),

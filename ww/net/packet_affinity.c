@@ -468,7 +468,7 @@ static void flowAffinityTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t 
 tunnel_t *flowAffinityTunnelCreate(flow_affinity_direction_t direction)
 {
     assert(direction == kFlowAffinityUpstream || direction == kFlowAffinityDownstream);
-    tunnel_t *t = packettunnelCreate(NULL, sizeof(flow_affinity_tunnel_state_t), 0);
+    tunnel_t *t = packettunnelCreate(NULL, sizeof(flow_affinity_tunnel_state_t));
     if (t == NULL)
         return NULL;
     flow_affinity_tunnel_state_t *state       = tunnelGetState(t);

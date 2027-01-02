@@ -105,3 +105,7 @@ WW_MUST_USE sbuf_t *sbufMoveRangeTo(buffer_pool_t *pool, sbuf_t *source, sbuf_t 
 /** Consume exactly bytes into sufficient resident memory. Source remains
  * caller-owned. */
 void sbufReadRangeToMemory(sbuf_t *source, void *destination, size_t bytes);
+
+/** Discard exactly bytes from the front of an owned ordinary or splice buffer.
+ * The caller keeps the source and its unread suffix. Missing pipe bytes are fatal. */
+void sbufDiscardRange(sbuf_t *source, size_t bytes);

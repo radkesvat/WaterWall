@@ -90,35 +90,6 @@ void bufferqueueDestroy(buffer_queue_t *self)
     bufferqueueInitEmpty(self);
 }
 
-/*
- * Reserving one slot first makes the insertion below infallible: STC only grows
- * when the ring is full, and after the reserve it provably is not. A NULL here
- * would mean the container itself is corrupt, and by
- * that point the Debug replacement has already destroyed the caller's original -
- * so there is nothing left to hand back and no honest failure to report.
- */
-static void bufferqueueInsertReserved(sbuf_t *slot, const char *where)
-{
-    if (UNLIKELY(slot == NULL))
-    {
-        printError("buffer queue: %s failed after a successful reservation", where);
-        abortProgramNow(1);
-    }
-}
-
-static sbuf_t *bufferqueueTakeBuffer(sbuf_t *buf)
-{
-    if (sbufIsSplice(buf))
-    {
-        // Its private pipe already owns the body; ordinary duplication would copy metadata as payload.
-    }
-    else
-    {
-        BUFFER_WONT_BE_REUSED(buf);
-    }
-    return buf;
-}
-
 bool bufferqueueTryAttachBudget(buffer_queue_t *self, buffer_budget_t *budget)
 {
     assert(self->budget == NULL && budget != NULL);
@@ -150,57 +121,45 @@ bool bufferqueueTryRebindBudget(buffer_queue_t *self, buffer_budget_t *destinati
     return true;
 }
 
-static bool bufferqueueTryInsert(buffer_queue_t *self, sbuf_t **b, bool front, buffer_budget_reservation_t *reservation)
+static bool bufferqueueTryInsert(buffer_queue_t *self, sbuf_t **b, bool front)
 {
     const buffer_budget_cost_t cost = bufferbudgetGetCost(*b);
     if (self->total_charge > SIZE_MAX - cost.charge || self->total_len > SIZE_MAX - cost.bytes)
         return false;
-    if (reservation != NULL)
-    {
-        assert(self->budget != NULL && reservation->budget == self->budget);
-        assert(reservation->cost.bytes == cost.bytes && reservation->cost.charge == cost.charge);
-    }
-    else if (self->budget != NULL && ! bufferbudgetTryAcquire(self->budget, cost))
+    if (self->budget != NULL && ! bufferbudgetTryAcquire(self->budget, cost))
         return false;
-
     if (! bufferqueueReserveExtra(self, 1))
     {
-        if (self->budget != NULL && reservation == NULL)
+        if (self->budget != NULL)
             bufferbudgetRelease(self->budget, cost);
         return false;
     }
-    // All fallible steps precede Debug allocation replacement.
-    sbuf_t *entry = bufferqueueTakeBuffer(*b);
-    assert(sbufGetQueueCharge(entry) == cost.charge);
-    sbuf_t **slot =
-        front ? ww_sbuffer_queue_t_push_front(&self->q, entry) : ww_sbuffer_queue_t_push_back(&self->q, entry);
-    bufferqueueInsertReserved((sbuf_t *) slot, "insert");
+
+    // Admission must precede Debug replacement. A splice wrapper owns its private pipe.
+    if (! sbufIsSplice(*b))
+    {
+        BUFFER_WONT_BE_REUSED(*b);
+    }
+    assert(sbufGetQueueCharge(*b) == cost.charge);
+    sbuf_t **slot = front ? ww_sbuffer_queue_t_push_front(&self->q, *b) : ww_sbuffer_queue_t_push_back(&self->q, *b);
+    if (UNLIKELY(slot == NULL))
+    {
+        LOGF("BufferQueue: insertion failed after a successful reservation");
+        abortProgramNow(1);
+    }
     self->total_len += cost.bytes;
     self->total_charge += cost.charge;
-    if (reservation != NULL)
-        *reservation = (buffer_budget_reservation_t) {0};
-    *b = entry;
     return true;
 }
 
 bool bufferqueueTryPushBack(buffer_queue_t *self, sbuf_t **b)
 {
-    return bufferqueueTryInsert(self, b, false, NULL);
+    return bufferqueueTryInsert(self, b, false);
 }
 
 bool bufferqueueTryPushFront(buffer_queue_t *self, sbuf_t **b)
 {
-    return bufferqueueTryInsert(self, b, true, NULL);
-}
-
-bool bufferqueueTryPushBackReserved(buffer_queue_t *self, sbuf_t **b, buffer_budget_reservation_t *reservation)
-{
-    return bufferqueueTryInsert(self, b, false, reservation);
-}
-
-bool bufferqueueTryPushFrontReserved(buffer_queue_t *self, sbuf_t **b, buffer_budget_reservation_t *reservation)
-{
-    return bufferqueueTryInsert(self, b, true, reservation);
+    return bufferqueueTryInsert(self, b, true);
 }
 
 sbuf_t *bufferqueuePushBack(buffer_queue_t *self, sbuf_t *b)

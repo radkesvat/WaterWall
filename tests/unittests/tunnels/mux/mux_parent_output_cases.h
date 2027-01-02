@@ -2107,9 +2107,24 @@ static void casePausedSplitFramesRetainWholeEntries(bool splice_input)
     uint32_t       pos      = 0;
     while (pos < kept_end)
     {
-        const uint32_t length = min((uint32_t) kSplitRead, kept_end - pos);
-        pqReceive(f.mux, f.parent_l, pqCarrierRead(&f, wire + pos, length, splice_input));
+        // End a carrier read three bytes into the next header. The first
+        // maximum DATA frame mixes a resident prefix, a pipe and ordinary input.
+        const uint32_t end    = pos < kSplitWire + 3U ? kSplitWire + 3U : kept_end;
+        const uint32_t length = min((uint32_t) kSplitRead, end - pos);
+        sbuf_t        *read;
+        if (splice_input && pos == 0)
+        {
+            const uint32_t prefix = kMuxFrameLength + 5U;
+            read                  = pqSpliceBytes(&f, wire + prefix, length - prefix);
+            memoryCopy(sbufShiftLeft(read, prefix), wire, prefix);
+        }
+        else
+            read = pqCarrierRead(&f, wire + pos, length, splice_input && pos != kSplitRead);
+        pqReceive(f.mux, f.parent_l, read);
         pos += length;
+        if (pos == kSplitWire + 3U)
+            twfRequire(frameQueued(child->l) == 1 && tunnelInputBytes(parent->t, parent->l, kReceiveUp) == 3,
+                       "maximum DATA consumed the next partial header");
         twfRequire(child->is_child && child->parent == parent,
                    "split frames closed the paused child far below its byte limit");
 #ifndef MUX_OUTPUT_CLIENT

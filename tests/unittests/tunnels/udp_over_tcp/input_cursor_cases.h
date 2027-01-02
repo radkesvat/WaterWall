@@ -335,6 +335,47 @@ static void testCursorMixed(void)
     }
 }
 
+static input_result_t cursorResidentRange(tunnel_t *self, line_t *l, input_t *view)
+{
+    discard         self;
+    stream_input_t *stream = inputStream(view);
+    const size_t    count  = ++cursor.calls;
+    sbuf_t         *body   = streamTakeBytes(stream, count);
+    twfRequire(body && sbufGetLength(body) == count && sbufGetHeadroom(body) >= 128 &&
+                   sbufIsSplice(body) == (count > 4 && cursor.pipe),
+               "range selection used bytes outside the request or lost onward padding");
+    sbufReadRangeToMemory(body, plain, count);
+    lineReuseBuffer(l, body);
+    twfRequire(streamAvailable(stream) == 8 - count, "range consumed its suffix");
+    sbuf_t *suffix = inputTake(view);
+    twfRequire(suffix == cursor.expected, "split replaced the source pipe");
+    sbufReadRangeToMemory(suffix, plain + count, 8 - count);
+    twfRequire(! memcmp(plain, "abcdPIPE", 8), "resident split changed bytes");
+    lineReuseBuffer(l, suffix);
+    return kInputReady;
+}
+
+static void testCursorResidentRanges(void)
+{
+    twfSetCase("only pipe bytes in the requested range can select pipe output");
+    cursorSetup(cursorResidentRange, true);
+    for (unsigned count = 1; count <= 6; ++count)
+    {
+        cursor.expected                   = input("abcdPIPE", 8, true, 4);
+        test_splice_inventory_hold_t held = {0};
+        if (count == 6)
+        {
+            cursor.pipe = false;
+            held        = testSpliceInventoryHoldAvailable(env.pool);
+            twfRequire(! bufferpoolGetSpliceBuffer(env.pool), "expected pipe checkout refusal");
+        }
+        decode(node, line, cursor.expected);
+        testSpliceInventoryReleaseHeld(&held);
+        twfRequire(cursor.calls == count && ! line->aborting, "range did not complete");
+    }
+    cursorTeardown();
+}
+
 static input_result_t cursorSparse(tunnel_t *self, line_t *l, input_t *view)
 {
     discard         self;
@@ -392,7 +433,14 @@ static input_result_t cursorPipeTail(tunnel_t *self, line_t *l, input_t *view)
     streamDiscardEmpty(stream);
     measuring      = true;
     measured_reads = 0;
-    twfRequire(streamSettle(stream, SIZE_MAX), "tiny pipe tail could not settle");
+    if (cursor.split_charge)
+        twfRequire(! streamSettle(stream, cursor.split_charge - 1) && streamAvailable(stream) == 2 && ! l->aborting,
+                   "protocol limit refusal consumed bytes or failed the line");
+    twfRequire(streamSettle(stream, cursor.split_charge ? cursor.split_charge : SIZE_MAX),
+               "tiny pipe tail could not settle");
+    if (cursor.split_charge)
+        twfRequire(streamRetainedCost(stream).charge == cursor.split_charge,
+                   "tail did not settle at the exact protocol limit");
     measuring = false;
     if (cursor.append)
         inputDrop(view); // Leading item supplied only the packing pressure.
@@ -413,9 +461,9 @@ static void testCursorPipeTail(bool append)
 {
     for (unsigned queued = 0; queued <= 1; ++queued)
     {
-        for (unsigned mode = 0; mode < 3; ++mode)
+        for (unsigned mode = 0; mode < (append ? 3U : 4U); ++mode)
         {
-            twfSetCase("pipe tail merge at exact overlap, one byte short and without a spare lease");
+            twfSetCase("pipe tail merge under line, inventory and protocol limits");
             cursorSetup(cursorPipeTail, mode == 0 || (append && mode == 2));
             cursor.append = append;
             // Padding alone puts this tiny source above the 4 KiB packing threshold.
@@ -429,6 +477,17 @@ static void testCursorPipeTail(bool append)
             sbuf_t           *second = input("b", 1, true, 0);
             buffer_pool_fit_t fit;
             twfRequire(bufferpoolQueryBestFit(env.pool, 2, 128, &fit), "pipe merge fallback geometry");
+            if (mode == 3)
+            {
+                /* The line can cover both outcomes. The protocol can retain
+                 * only an exact ordinary allocation plus the segment. */
+                size_t capacity;
+                twfRequire(sbufTryComputeCapacity(2, 128, &capacity) &&
+                               sbufTryComputeQueueCharge(capacity, &cursor.split_charge) &&
+                               cursor.split_charge < fit.allocation_charge,
+                           "protocol ceiling must exclude the pooled fallback");
+                cursor.split_charge += tunnelInputSegmentSize();
+            }
             const size_t sources =
                 lineInputCost(line, decode_upstream).charge + (queued ? sbufGetQueueCharge(second) : 0);
             const size_t    overlap = (append ? 1 : sbufGetAllocationCharge(second)) + fit.allocation_charge;
@@ -536,6 +595,7 @@ static void testInputCursor(void)
 #if WW_HAVE_SPLICE
     testCursorReservedPipe();
     testCursorMixed();
+    testCursorResidentRanges();
     testCursorSparse();
     testCursorPipeTail(false);
     testCursorPipeTail(true);

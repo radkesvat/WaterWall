@@ -100,7 +100,7 @@ tunnel_t *pingipv4NodeCreate(node_t *node, ping_ipv4_role_t role)
         return NULL;
     }
 
-    tunnel_t *t = packettunnelCreate(node, sizeof(ping_ipv4_node_state_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(ping_ipv4_node_state_t));
     if (t == NULL)
     {
         return NULL;

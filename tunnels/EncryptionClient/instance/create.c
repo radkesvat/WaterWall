@@ -232,7 +232,7 @@ tunnel_t *encryptionclientTunnelCreate(node_t *node)
         node->layer_group_next_node = kNodeLayer3;
         node->required_padding_left = kEncryptionPacketNonceSize;
     }
-    tunnel_t *t = packet_mode ? packettunnelCreate(node, sizeof(encryptionclient_tstate_t), 0)
+    tunnel_t *t = packet_mode ? packettunnelCreate(node, sizeof(encryptionclient_tstate_t))
                               : tunnelCreate(node, sizeof(encryptionclient_tstate_t), 0);
     if (t == NULL)
         return NULL;

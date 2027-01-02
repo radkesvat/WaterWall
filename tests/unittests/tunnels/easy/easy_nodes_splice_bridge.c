@@ -251,7 +251,7 @@ static void bridgePacketReturn(void)
     // predecessor. The relay can run inline, but its next downstream hop is A again.
     memoryZero(&bridge, sizeof(bridge));
     tunnel_t *source = tunnelCreate(NULL, 0, 0);
-    tunnel_t *relay  = packettunnelCreate(NULL, 0, 0);
+    tunnel_t *relay  = packettunnelCreate(NULL, 0);
     tunnel_t *target = tunnelCreate(NULL, 0, 0);
     easyRequire(source && relay && target, "create Bridge return path");
     tunnel_t *a = fixtureBridge(), *b = fixtureBridge();

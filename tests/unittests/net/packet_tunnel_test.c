@@ -80,10 +80,13 @@ static void installRecorders(tunnel_t *t)
 static void testPacketTunnelLifecycleCallbacksPassThrough(void)
 {
     tunnel_t *prev          = tunnelCreate(NULL, 0, 0);
-    tunnel_t *packet_tunnel = packettunnelCreate(NULL, 0, 0);
+    tunnel_t *packet_tunnel = packettunnelCreate(NULL, 1);
     tunnel_t *next          = tunnelCreate(NULL, 0, 0);
 
     require(prev != NULL && packet_tunnel != NULL && next != NULL, "failed to create lifecycle test tunnels");
+    require(tunnelGetStateSize(packet_tunnel) >= 1 && tunnelGetLineStateSize(packet_tunnel) == 0,
+            "a packet tunnel must reserve only its tunnel state");
+    require(packettunnelCreate(NULL, SIZE_MAX) == NULL, "unrepresentable packet tunnel state was accepted");
 
     tunnelBind(prev, packet_tunnel);
     tunnelBind(packet_tunnel, next);
@@ -338,9 +341,16 @@ static input_result_t receiveAnchorPacket(tunnel_t *t, line_t *line, input_t *in
 
 static void testAnchorPublication(void)
 {
-    tunnel_t *left  = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
+    tunnel_t *with_line_state = tunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 1);
+    require(with_line_state != NULL, "could not create tunnel with line state");
+    require(! packettunnelConfigureLifecycleAnchor(
+                with_line_state, "invalid", unusedAnchorPayload, kPacketLifecycleAnchorPublishUpstream),
+            "a generic tunnel with line state became a packet anchor");
+    tunnelDestroy(with_line_state);
+
+    tunnel_t *left  = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t));
     tunnel_t *relay = tunnelCreate(NULL, 0, 0);
-    tunnel_t *right = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
+    tunnel_t *right = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t));
     require(left && relay && right, "could not create device anchors");
     tunnelBind(left, relay);
     tunnelBind(relay, right);
@@ -400,9 +410,9 @@ static void testOpaqueFlowModeResolution(void)
         char      upstream_type[] = "PingServer", downstream_type[] = "PingClient";
         node_t    far_node = {.type = cases[i].direction == kPacketLifecycleAnchorPublishUpstream ? upstream_type
                                                                                                   : downstream_type};
-        tunnel_t *device   = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
-        tunnel_t *peer     = packettunnelCreate(&peer_node, 0, 0);
-        tunnel_t *far      = packettunnelCreate(&far_node, 0, 0);
+        tunnel_t *device   = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t));
+        tunnel_t *peer     = packettunnelCreate(&peer_node, 0);
+        tunnel_t *far      = packettunnelCreate(&far_node, 0);
         require(device != NULL && peer != NULL && far != NULL, "cannot create opaque topology fixture");
         if (cases[i].direction == kPacketLifecycleAnchorPublishUpstream)
         {

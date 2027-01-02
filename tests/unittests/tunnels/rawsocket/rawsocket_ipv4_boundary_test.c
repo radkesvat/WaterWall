@@ -124,7 +124,7 @@ int main(void)
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 4096, 0);
 
-    tunnel_t *t          = packettunnelCreate(NULL, sizeof(rawsocket_tstate_t), 0);
+    tunnel_t *t          = packettunnelCreate(NULL, sizeof(rawsocket_tstate_t));
     tunnel_t *forwarding = tunnelCreate(NULL, 0, 0);
     twfRequire(t != NULL && forwarding != NULL, "failed to create the RawSocket boundary fixture");
 

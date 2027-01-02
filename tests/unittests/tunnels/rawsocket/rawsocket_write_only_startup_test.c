@@ -144,7 +144,7 @@ int main(void)
     testCaseSet("rawsocket_write_only_startup_test");
     node_t node = {.next = NULL};
 
-    tunnel_t *t = packettunnelCreate(&node, sizeof(rawsocket_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(&node, sizeof(rawsocket_tstate_t));
     require(t != NULL, "failed to create the write-only RawSocket test tunnel");
     require(packettunnelConfigureLifecycleAnchor(t, "RawSocket", noopPayload, kPacketLifecycleAnchorPublishDownstream),
             "failed to configure the write-only RawSocket packet anchor");

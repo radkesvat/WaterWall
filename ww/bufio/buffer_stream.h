@@ -2,8 +2,8 @@
 
 /*
  * Stream-like container for staged reads over queued ordinary resident buffers.
- * Every API requires ordinary input, including bounded CRLF searches. Fixed-header
- * protocols accepting private pipes use splice_stream.h instead.
+ * Every API requires ordinary input, including bounded CRLF searches. Decode
+ * incoming frames directly on the borrowed stream cursor in tunnel_input.h.
  */
 
 #include "wlibc.h"

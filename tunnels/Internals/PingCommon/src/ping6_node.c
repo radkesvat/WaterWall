@@ -290,7 +290,7 @@ static void ping6Destroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
 tunnel_t *ping6NodeCreate(node_t *node, ping6_role_t role)
 {
-    tunnel_t *t = packettunnelCreate(node, sizeof(ping6_node_state_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(ping6_node_state_t));
     if (t == NULL)
     {
         return NULL;

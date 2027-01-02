@@ -99,14 +99,11 @@ add_library(ww STATIC
     bufio/context_queue.c
     bufio/buffer_budget.c
     bufio/buffer_queue.c
-    bufio/buffer_reader.c
     bufio/generic_pool.c
     bufio/threadsafe_generic_pool.c
     bufio/master_pool.c
     bufio/shiftbuffer.c
     bufio/splice_buffer.c
-    bufio/splice_frame_reader.c
-    bufio/splice_stream.c
     
     # Utilities
     utils/base64.c
@@ -1754,7 +1751,6 @@ if(BUILD_TESTING)
         bufio/buffer_pool.c
         bufio/buffer_budget.c
         bufio/buffer_queue.c
-        bufio/buffer_reader.c
         bufio/buffer_stream.c
         libc/wfrand.c
         instance/global_state.c

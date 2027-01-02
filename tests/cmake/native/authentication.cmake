@@ -1,7 +1,6 @@
 if(TARGET AuthenticationServer AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   waterwall_add_native_executable(authenticationserver_api_concurrency_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authenticationserver_api_concurrency_test.c
-    ${CMAKE_SOURCE_DIR}/ww/bufio/splice_stream.c
     ${CMAKE_SOURCE_DIR}/ww/bufio/splice_buffer.c
     ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_budget.c
     ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c

@@ -3,9 +3,6 @@
 # into each fixture. Separate executables also isolate private structure.h files.
 
 set(WATERWALL_LINE_FAILURE_WW_SOURCES
-  ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_reader.c
-  ${CMAKE_SOURCE_DIR}/ww/bufio/splice_frame_reader.c
-  ${CMAKE_SOURCE_DIR}/ww/bufio/splice_stream.c
   ${CMAKE_SOURCE_DIR}/ww/bufio/splice_buffer.c
   ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_budget.c
   ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c

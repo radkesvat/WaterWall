@@ -53,7 +53,7 @@ tunnel_t *synreplyTunnelCreate(node_t *node)
         return NULL;
     }
 
-    tunnel_t *t = packettunnelCreate(node, sizeof(synreply_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(synreply_tstate_t));
     if (t == NULL)
     {
         return NULL;

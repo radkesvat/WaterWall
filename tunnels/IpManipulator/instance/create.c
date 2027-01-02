@@ -277,7 +277,7 @@ static void ipmanipulatorFinishDown(tunnel_t *t, line_t *packet)
 
 tunnel_t *ipmanipulatorCreate(node_t *node)
 {
-    tunnel_t *t = packettunnelCreate(node, sizeof(ipmanipulator_tstate_t), 0);
+    tunnel_t *t = packettunnelCreate(node, sizeof(ipmanipulator_tstate_t));
     if (! t)
     {
         return NULL;

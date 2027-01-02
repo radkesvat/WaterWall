@@ -1,4 +1,4 @@
-#include "splice_stream.h"
+#include "splice_buffer.h"
 #include "tunnel_dispatch_internal.h"
 #include "tunnel_stream.h"
 
@@ -13,8 +13,7 @@ void dispatchInputOpen(input_t *view, tunnel_t *self, line_t *line, bool upstrea
                        .stream.owner = is_stream ? view : NULL,
                        .arrival      = {.buf = incoming, .time_us = time_us},
                        .charged      = charged,
-                       .retry        = incoming == NULL,
-                       .discard_fd   = -1};
+                       .retry        = incoming == NULL};
     if (! line->is_packet_line)
     {
         tunnel_input_t *input = slotInput(line, self, upstream);
@@ -81,8 +80,7 @@ size_t tunnelInputSegmentSize(void)
 stream_input_t *inputStream(input_t *input)
 {
     /* A selector can resolve an offer during the callback. */
-    if (! input->stream.owner && ! input->line->is_packet_line &&
-        lineInputIsStream(input->line, input->self, input->upstream))
+    if (! input->stream.owner && lineInputIsStream(input->line, input->self, input->upstream))
         input->stream.owner = input;
     return input->stream.owner ? &input->stream : NULL;
 }
@@ -282,7 +280,7 @@ static sbuf_t *moveFront(input_t *view, size_t bytes, sbuf_t *out, bool retain, 
             if (out)
                 out = sbufMoveRangeTo(pool, source, out, count, total, bufferpoolGetLargeBufferPadding(pool));
             else
-                splicestreamDiscardRange(source, count, &view->discard_fd);
+                sbufDiscardRange(source, count);
             if (clear)
                 memorySecureZero(clear, count);
             remaining -= count;
@@ -897,7 +895,6 @@ buffer_budget_cost_t streamRetainedCost(const stream_input_t *stream)
 void dispatchInputClose(input_t *view, bool keep)
 {
     beforeMutation(view);
-    splicestreamCloseDiscard(&view->discard_fd);
     if (! inputHasItem(view))
         return;
     if (keep && retainArrival(view, SIZE_MAX))

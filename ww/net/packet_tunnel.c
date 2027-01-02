@@ -162,16 +162,10 @@ static void packettunnelLifecycleAnchorDownstreamFinish(tunnel_t *t, line_t *lin
     abortProgramNow(1);
 }
 
-tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
+tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size)
 {
-    if (UNLIKELY(lstate_size != 0))
-    {
-        return NULL;
-    }
-
     tunnel_t *t = tunnelCreate(node, tstate_size, 0);
 
-    // Invalid or unrepresentable state sizes remain a nullable constructor result.
     if (! t)
     {
         return NULL;

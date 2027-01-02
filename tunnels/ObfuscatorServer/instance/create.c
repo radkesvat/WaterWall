@@ -8,7 +8,7 @@ tunnel_t *obfuscatorserverTunnelCreate(node_t *node)
     getBoolFromJsonObjectOrDefault(&stream_records, node->node_settings_json, "tls_record_header", false);
     const bool legacy_header = getBoolFromJsonObject(&stream_records, node->node_settings_json, "tls_header");
     tunnel_t  *t             = stream_records ? tunnelCreate(node, sizeof(obfuscatorserver_tstate_t), 0)
-                                              : packettunnelCreate(node, sizeof(obfuscatorserver_tstate_t), 0);
+                                              : packettunnelCreate(node, sizeof(obfuscatorserver_tstate_t));
     if (! t)
     {
         return NULL;

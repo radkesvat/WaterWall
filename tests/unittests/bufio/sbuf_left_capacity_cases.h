@@ -1,20 +1,11 @@
 /*
  * Covers: splice-aware left-capacity repair and exclusive replacement ownership.
- * Setup: Included after splice_stream_cases.h by bufio_contract_test.c; reuses
+ * Setup: Included after splice_range_cases.h by bufio_contract_test.c; reuses
  * its pool, source pipes and syscall fault probes.
  * Cases: ordinary/splice fast paths, empty payloads, complete prefix/body order,
  * full onward padding, pipe checkout/padding refusal and partial transfer fallback.
  * CTest: waterwall.bufio_contract_unit; waterwall.bufio_contract_no_splice_unit.
  */
-
-static void leftCapacityCheckPayload(buffer_pool_t *pool, sbuf_t *buf, const uint8_t *expected, uint32_t length)
-{
-    uint8_t actual[32];
-    require(length <= sizeof(actual) && sbufGetLength(buf) == length, "left-capacity repair changed payload length");
-    sbufReadRangeToMemory(buf, actual, length);
-    require(memoryEqual(actual, expected, length), "left-capacity repair changed payload bytes or order");
-    bufferpoolReuseBuffer(pool, buf);
-}
 
 static void testOrdinaryLeftCapacity(void)
 {
@@ -48,7 +39,7 @@ static void testOrdinaryLeftCapacity(void)
                 bufferpoolReuseBuffer(fixture.pool, recycled);
                 bufferpoolReuseBuffer(fixture.pool, second);
             }
-            leftCapacityCheckPayload(fixture.pool, result, wire, length);
+            requireRangeBytes(fixture.pool, result, wire, length);
         }
     poolFixtureDestroy(&fixture);
 }
@@ -82,26 +73,25 @@ static void testSpliceLeftCapacity(void)
                 const size_t   cursor = sbufGetHeadroom(source);
                 uint32_t       before[4], after[4];
                 bufferpoolCachedTierCountsForTest(fixture.pool, &before[0], &before[1], &before[2], &before[3]);
-                streamProbe     = true;
-                streamReadBytes = streamSpliceBytes = 0;
+                startRangeProbe(kTransferNormal);
                 sbuf_t *result                      = sbufEnsureHeadroom(fixture.pool, source, need);
-                streamProbe                         = false;
+                rangeProbe.active                   = false;
                 bufferpoolCachedTierCountsForTest(fixture.pool, &after[0], &after[1], &after[2], &after[3]);
-                require(sbufIsSplice(result) && sbufGetHeadroom(result) >= need && streamReadBytes == 0,
+                require(sbufIsSplice(result) && sbufGetHeadroom(result) >= need && rangeProbe.read == 0,
                         "splice headroom repair materialized available pipe storage or lost padding");
                 if (mode != 2)
-                    require(result == source && sbufGetHeadroom(result) == cursor && streamSpliceBytes == 0 &&
+                    require(result == source && sbufGetHeadroom(result) == cursor && rangeProbe.spliced == 0 &&
                                 memoryEqual(before, after, sizeof(before)),
                             "sufficient splice headroom changed the buffer, pipe or pool caches");
                 else
                 {
-                    require(result != source && sbufGetHeadroom(result) >= 64 && streamSpliceBytes == body,
+                    require(result != source && sbufGetHeadroom(result) >= 64 && rangeProbe.spliced == body,
                             "splice replacement lost onward padding or private-body bytes");
                     require(fcntl(source_metadata.pipefd[0], F_GETFD) < 0 && errno == EBADF &&
                                 fcntl(source_metadata.pipefd[1], F_GETFD) < 0 && errno == EBADF,
                             "splice replacement retained its consumed unmanaged source pipe");
                 }
-                leftCapacityCheckPayload(fixture.pool, result, wire, prefix + body);
+                requireRangeBytes(fixture.pool, result, wire, prefix + body);
             }
     poolFixtureDestroy(&fixture);
 }
@@ -110,24 +100,21 @@ static void testLeftCapacityTransferFallback(void)
 {
     pool_fixture_t fixture  = poolFixtureCreate(1024, 128, 64, 64);
     const uint8_t  wire[]   = "prefix!abcdef";
-    const unsigned faults[] = {1, 3, 5};
+    const transfer_fault_t faults[] = {kTransferInterrupt, kTransferAgain, kTransferPartialRefusal};
     for (size_t i = 0; i < ARRAY_SIZE(faults); ++i)
     {
         sbuf_t                        *source   = makeSpliceTestBuffer(fixture.pool, wire, 7, wire + 7, 6);
         const splice_buffer_metadata_t metadata = sbufSpliceMetadata(source);
-        streamProbe                             = true;
-        streamTransferFault                     = faults[i];
-        streamReadBytes = streamSpliceBytes = 0;
+        startRangeProbe(faults[i]);
         sbuf_t *result                      = sbufEnsureHeadroom(fixture.pool, source, 58);
-        streamProbe                         = false;
-        streamTransferFault                 = 0;
-        const bool fallback                 = faults[i] != 1;
-        require(sbufIsSplice(result) == ! fallback && streamReadBytes == (fallback ? 13U : 0U) &&
+        rangeProbe.active                   = false;
+        const bool fallback                 = faults[i] != kTransferInterrupt;
+        require(sbufIsSplice(result) == ! fallback && rangeProbe.read == (fallback ? 13U : 0U) &&
                     sbufGetHeadroom(result) >= 64,
                 "left-capacity transfer refusal lost complete fallback or onward headroom");
-        require(streamSpliceBytes == (faults[i] == 5 ? 1U
-                                      : fallback     ? 0U
-                                                     : 6U),
+        require(rangeProbe.spliced == (faults[i] == kTransferPartialRefusal ? 1U
+                                       : fallback                           ? 0U
+                                                                            : 6U),
                 "left-capacity transfer lost partial progress or EINTR handling");
         sbuf_t *recycled = bufferpoolGetSpliceBuffer(fixture.pool);
         sbuf_t *second   = bufferpoolGetSpliceBuffer(fixture.pool);
@@ -136,7 +123,7 @@ static void testLeftCapacityTransferFallback(void)
                 "splice source was not recycled exactly once with its empty pipe");
         bufferpoolReuseBuffer(fixture.pool, recycled);
         bufferpoolReuseBuffer(fixture.pool, second);
-        leftCapacityCheckPayload(fixture.pool, result, wire, sizeof(wire) - 1);
+        requireRangeBytes(fixture.pool, result, wire, sizeof(wire) - 1);
     }
     poolFixtureDestroy(&fixture);
 }
@@ -162,7 +149,7 @@ static void testLeftCapacityDestinationRefusal(void)
         require(recycled == source && sbufGetLength(recycled) == 0 && sbufSpliceIsReusable(recycled),
                 "destination refusal failed to return the consumed source pipe");
         bufferpoolReuseBuffer(fixture.pool, recycled);
-        leftCapacityCheckPayload(fixture.pool, result, wire, sizeof(wire) - 1);
+        requireRangeBytes(fixture.pool, result, wire, sizeof(wire) - 1);
         testSpliceInventoryReleaseHeld(&held);
         poolFixtureDestroy(&fixture);
     }
