@@ -520,17 +520,19 @@ handed off to WaterWall can still reach its receiver.
   with no queued application bytes. The peer may still send data and ACKs.
   Return outstanding receive credit once when the closer takes ownership.
   A refused handoff aborts that flow.
-- The closer writes until the peer has every accepted byte and then requests a TX-only shutdown. Its tuple stays
-  registered as *draining* - neither active nor a tombstone - so it cannot be evicted while this node still owns the
-  PCB. A `30` second deadline covers both queued-byte delivery and a FIN that lwIP has accepted but cannot yet allocate.
-  In that latter state `tcp_shutdown()` returns success with `TF_CLOSEPEND`; the closer keeps its callbacks, registry
-  ownership, and deadline, and records peer EOF without retiring. An actual transition to `FIN_WAIT_1`, `FIN_WAIT_2`,
-  `CLOSING`, or `LAST_ACK` with `TF_CLOSEPEND` clear means the FIN was queued; this real state is reconciled before the
-  pending-FIN deadline, so a transition made by the same timer tick wins at deadline equality. `TIME_WAIT` is graceful
-  terminal reconciliation and retires the closer without aborting the PCB. A separate `60` second peer-close deadline
-  covers active closing states. Closers are also bounded by a shared `16 MiB` byte budget and a `4096` object count;
-  past any bound, the PCB is aborted exactly once rather than reporting a clean but truncated EOF or leaving an
-  untracked PCB.
+- The closer requests TX-only shutdown once lwIP accepts the remaining bytes.
+  The tuple stays *draining* until the peer sends FIN and acknowledges the
+  payload. This keeps window updates and ACKs routable even if other closes
+  fill the tombstone ring. A `30` second deadline covers both queued-byte
+  delivery to lwIP and a FIN that lwIP has accepted but cannot yet allocate.
+  In the latter case, `tcp_shutdown()` sets `TF_CLOSEPEND`. The closer keeps
+  its callbacks, registry entry and deadline, even after peer EOF. A transition
+  to `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSING` or `LAST_ACK` with `TF_CLOSEPEND`
+  clear takes precedence over expiry on the same tick. The queued FIN starts
+  a separate 60-second wait for peer FIN and payload acknowledgment.
+  `TIME_WAIT` ends the drain gracefully. Closers share a 16 MiB byte budget
+  and a limit of 4,096 objects per node. Exceeding a limit or missing a
+  deadline aborts the affected PCB once.
 - The FIN is sent with a TX-only shutdown, never `tcp_close()`. lwIP resets and frees a PCB whenever `tcp_close()` runs
   in `ESTABLISHED` or `CLOSE_WAIT` with receive credit outstanding - and this node returns credit from an owner-worker
   task, and withholds it entirely while the previous tunnel is paused, so that is the ordinary state rather than an

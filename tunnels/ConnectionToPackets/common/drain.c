@@ -207,7 +207,7 @@ static void ctpDrainRetireAndFreeLocked(ctp_tcp_drain_t *drain, bool graceful)
 }
 
 /*
- * The FIN is out and the peer has stopped sending, so lwIP can finish the
+ * All payload is acknowledged and the peer has closed, so lwIP can finish the
  * connection on its own. Detaching first is what makes freeing the closer safe
  * even when this is reached from inside one of its callbacks; from here lwIP's
  * default receive handler credits and releases anything that still arrives.
@@ -223,7 +223,7 @@ static ctp_drain_advance_result_t ctpDrainAbortLocked(ctp_tcp_drain_t *drain, co
 {
     if (atomicLogRateLimiterShouldLog(&g_drain_abort_log, kCtpDrainLogIntervalMs))
     {
-        LOGW("ConnectionToPackets: aborting a closing TCP flow (%s), %u byte(s) undelivered",
+        LOGW("ConnectionToPackets: aborting a closing TCP flow (%s), %u byte(s) still awaiting tcp_write",
              why,
              (unsigned int) (drain->len - drain->written));
     }
@@ -242,17 +242,15 @@ static ctp_drain_advance_result_t ctpDrainAbortLocked(ctp_tcp_drain_t *drain, co
 // ---------------------------------------------------------------------------
 
 /*
- * The second phase: the FIN is out and every byte is with lwIP.
- *
- * Deliberately does nothing to the pcb. Re-running the shutdown is what
- * called out - lwIP would refuse it and the old helper answered that refusal
- * with tcp_close(), setting TF_RXCLOSED and turning the peer's next legal byte
- * into a reset. All that is left is to notice the peer finishing, and to stop
- * waiting if it never does.
+ * LAST_ACK and CLOSING mean the FIN is queued. A closed window or pacing
+ * can still leave data ahead of it. Keep routing ACKs and window updates
+ * until lwIP restores all payload credit. tcp_sndbuf() caps the result at
+ * 16 bits, so use the full counter. A FIN alone consumes no payload credit
+ * and its final ACK can move CLOSING to TIME_WAIT without a sent callback.
  */
 static ctp_drain_advance_result_t ctpDrainAdvanceClosingLocked(ctp_tcp_drain_t *drain, uint64_t now_ms)
 {
-    if (drain->peer_finished)
+    if (drain->peer_finished && drain->pcb->snd_buf == TCP_SND_BUF)
     {
         return ctpDrainFinishClosedLocked(drain);
     }
@@ -267,7 +265,7 @@ static ctp_drain_advance_result_t ctpDrainAdvanceClosingLocked(ctp_tcp_drain_t *
          * closer removes it from every lwIP list itself, and the reset tells a
          * peer that stopped talking mid-exchange that the connection is gone.
          */
-        return ctpDrainAbortLocked(drain, "the peer never closed its half of the connection");
+        return ctpDrainAbortLocked(drain, "the peer-close or payload acknowledgment deadline expired");
     }
 
     return kCtpDrainAlive;
@@ -310,11 +308,7 @@ static ctp_drain_advance_result_t ctpDrainEnterClosingLocked(ctp_tcp_drain_t *dr
     drain->phase       = (uint8_t) kCtpCloserClosing;
     drain->deadline_ms = now_ms + (uint64_t) kCtpCloserPeerCloseTimeoutMs;
 
-    if (drain->peer_finished)
-    {
-        return ctpDrainFinishClosedLocked(drain);
-    }
-    return kCtpDrainAlive;
+    return ctpDrainAdvanceClosingLocked(drain, now_ms);
 }
 
 static ctp_drain_advance_result_t ctpDrainAdvanceFinPendingLocked(ctp_tcp_drain_t *drain, uint64_t now_ms)
@@ -440,13 +434,8 @@ static ctp_drain_advance_result_t ctpDrainAdvanceDeliveringLocked(ctp_tcp_drain_
         return ctpDrainAbortLocked(drain, "the PCB did not enter a FIN state after shutdown");
     }
 
-    /*
-     * The exchange is not over yet. The peer still has to acknowledge the data
-     * and the FIN, and it may keep sending in the other direction, so the closer
-     * stays alive - crediting whatever arrives so its receive window cannot shut
-     * - until the peer's own FIN or the deadline. Retiring now would hand the
-     * tuple to an evictable tombstone while this node still owns the pcb.
-     */
+    /* Keep crediting the peer's remaining input while waiting for its
+     * FIN and acknowledgment of our payload. */
     return ctpDrainEnterClosingLocked(drain, now_ms);
 }
 
@@ -566,8 +555,7 @@ static err_t ctpDrainRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *
 
         /*
          * A half-close does not stop the peer reading the bytes still owed, so
-         * this only ends the closer once its own FIN is already out. Otherwise
-         * the drain keeps writing and shuts down afterwards, from CLOSE_WAIT.
+         * keep the route until shutdown and acknowledgment of all payload.
          */
         return ctpDrainAdvanceLocked(drain, ctpNowMs()) == kCtpDrainAborted ? ERR_ABRT : ERR_OK;
     }
@@ -599,7 +587,7 @@ static void ctpDrainErrorCallback(void *arg, err_t err)
         return;
     }
 
-    LOGD("ConnectionToPackets: closing TCP flow failed with error %d, %u byte(s) undelivered",
+    LOGD("ConnectionToPackets: closing TCP flow failed with error %d, %u byte(s) still awaiting tcp_write",
          (int) err,
          (unsigned int) (drain->len - drain->written));
 

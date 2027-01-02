@@ -212,8 +212,7 @@ enum
     kCtpDrainTimeoutMs = 30U * 1000U,
 
     /*
-     * How long a closer then waits for the peer to finish its own half, measured
-     * from the moment the FIN went out.
+     * Time from queuing our FIN to receiving peer FIN and all payload ACKs.
      *
      * A half-close lets the peer keep sending for as long as it likes, and lwIP
      * will not step in: tcp_slowtmr() only times out a pcb sitting in FIN_WAIT_2

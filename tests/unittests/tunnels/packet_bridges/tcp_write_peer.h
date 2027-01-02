@@ -142,11 +142,16 @@ static void attachWritePeer(write_peer_t *peer, struct netif *netif, struct tcp_
     TCP_REG_ACTIVE(pcb);
 }
 
-static void acknowledgeWrite(write_peer_t *peer, struct netif *netif)
+enum
 {
-    const uint32_t before     = peer->received;
-    uint8_t        packet[40] = {0x45};
-    PUT_BE16(packet + 2, sizeof(packet));
+    kWriteAckSize = 40
+};
+
+static void makeWriteAck(uint8_t packet[kWriteAckSize], uint32_t sequence, uint32_t ack, uint16_t window, bool fin)
+{
+    memoryZero(packet, kWriteAckSize);
+    packet[0] = 0x45;
+    PUT_BE16(packet + 2, kWriteAckSize);
     packet[8]  = 64;
     packet[9]  = IP_PROTO_TCP;
     packet[12] = packet[16] = 192;
@@ -155,11 +160,18 @@ static void acknowledgeWrite(write_peer_t *peer, struct netif *netif)
     packet[19]              = 1;
     PUT_BE16(packet + 20, 40000);
     PUT_BE16(packet + 22, 8000);
-    PUT_BE32(packet + 28, before + (unsigned) peer->finished);
+    PUT_BE32(packet + 24, sequence);
+    PUT_BE32(packet + 28, ack);
     packet[32] = 0x50;
-    packet[33] = TCP_ACK;
-    PUT_BE16(packet + 34, UINT16_MAX);
-    twfRequire(calcFullPacketChecksum(packet, sizeof(packet)), "ACK checksum construction failed");
+    packet[33] = TCP_ACK | (fin ? TCP_FIN : 0);
+    PUT_BE16(packet + 34, window);
+    twfRequire(calcFullPacketChecksum(packet, kWriteAckSize), "ACK checksum construction failed");
+}
+
+static void acknowledgeWrite(write_peer_t *peer, struct netif *netif)
+{
+    uint8_t packet[kWriteAckSize];
+    makeWriteAck(packet, 0, peer->received + (unsigned) peer->finished, UINT16_MAX, false);
     struct pbuf *input = pbuf_alloc(PBUF_RAW, sizeof(packet), PBUF_POOL);
     twfRequire(input != NULL && pbuf_take(input, packet, sizeof(packet)) == ERR_OK, "ACK storage failed");
     twfRequire(wwLwipEngineInput(wwLwipEngineCurrent(), input, netif) == ERR_OK, "ACK input failed");
@@ -188,7 +200,7 @@ static void stageReadBeforeFin(tunnel_t *bridge, tunnel_t *application, line_t *
     twfRequire(tunnelRetryPending(bridge, line, upstream), "bridge lost its receive retry before peer FIN");
 }
 
-static void runWriteCases(bridge_close_mode_t mode)
+static void openWritePeerMessages(void)
 {
     // The rejection cases wrap submissions. This path drives the real
     // owner queue through the worker's ACK, poll and final receive tasks.
@@ -199,7 +211,24 @@ static void runWriteCases(bridge_close_mode_t mode)
     mutexInit(&worker->control_mutex);
     workerMessagesInit(worker);
     twfRequire(workerMessagesOpenAdmission(worker), "could not open the bridge owner queue");
+}
 
+static void closeWritePeerMessages(void)
+{
+    worker_t      *worker   = getCurrentWorker();
+    master_pool_t *messages = GSTATE.masterpool_messages;
+    workerMessagesCloseAdmission(worker);
+    workerMessagesCleanupPending(worker);
+    workerMessagesDestroy(worker);
+    mutexDestroy(&worker->control_mutex);
+    GSTATE.masterpool_messages = NULL;
+    masterpoolMakeEmpty(messages);
+    masterpoolDestroy(messages);
+}
+
+static void runWriteCases(bridge_close_mode_t mode)
+{
+    openWritePeerMessages();
     const uint32_t previous_timeout = GSTATE.line_close_timeout_ms;
     write_clock_ms                  = __real_getHRTimeUs() / 1000U + 1;
     GSTATE.line_close_timeout_ms    = 80;
@@ -215,13 +244,7 @@ static void runWriteCases(bridge_close_mode_t mode)
     }
     runSegmentedWrite(mode, kAckBeforeDeadline);
 
-    workerMessagesCloseAdmission(worker);
-    workerMessagesCleanupPending(worker);
-    workerMessagesDestroy(worker);
-    mutexDestroy(&worker->control_mutex);
-    GSTATE.masterpool_messages = NULL;
-    masterpoolMakeEmpty(messages);
-    masterpoolDestroy(messages);
+    closeWritePeerMessages();
     write_clock_ms               = 0;
     GSTATE.line_close_timeout_ms = previous_timeout;
 }

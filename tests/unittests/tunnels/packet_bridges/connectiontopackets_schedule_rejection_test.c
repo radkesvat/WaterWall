@@ -4,7 +4,8 @@
  * Cases: casePacketInit, caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
  * caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
  * caseTerminalPayloadReentry, caseOwnerClosesDuringDelivery, caseCreditHeldAtHandoff, caseStopOrdering,
- * caseScaledSendCapacity, caseSegmentPressure, caseUdpTasksAfterQuiesceRequest, casePausedUdpReadAtDeadline
+ * caseScaledSendCapacity, caseSegmentPressure, caseClosingRoute, caseUdpTasksAfterQuiesceRequest,
+ * casePausedUdpReadAtDeadline
  * CTest: waterwall.connectiontopackets_schedule_rejection_unit
  */
 /* Real CTP owner-engine callbacks reconcile refused scheduled work without
@@ -629,6 +630,25 @@ static void checkStoppedWrite(tunnel_t *bridge, line_t *line, uint32_t acknowled
                "CTP lost the ACK or changed the unwritten suffix");
 }
 
+static struct tcp_pcb *ctpAttachWritePeer(ctp_fixture_t *fixture, ctp_netif_ctx_t *ctx, write_peer_t *peer)
+{
+    struct tcp_pcb *pcb = ctpAttachTestPcb(fixture, 0);
+    ctp_lstate_t   *ls  = lineGetState(fixture->line, fixture->ctp);
+    enterEngine();
+    ls->netif_ctx = ctx;
+    ls->connected = true;
+    attachWritePeer(peer, &ctx->netif, pcb);
+    ls->flow_key = (ctp_flow_key_t) {.local_addr_network  = ip_2_ip4(&pcb->local_ip)->addr,
+                                     .remote_addr_network = ip_2_ip4(&pcb->remote_ip)->addr,
+                                     .local_port          = pcb->local_port,
+                                     .remote_port         = pcb->remote_port,
+                                     .protocol            = IP_PROTO_TCP};
+    twfRequire(ctpFlowRegister(fixture->ctp, ls, pcb, IP_PROTO_TCP), "CTP flow registration failed");
+    leaveEngine();
+    g_submit_expectation = kCtpSubmitLive;
+    return pcb;
+}
+
 static void runSegmentedWrite(bridge_close_mode_t mode, bridge_ack_time_t timing)
 {
     ctp_fixture_t *fixture = g_fixture;
@@ -639,23 +659,10 @@ static void runSegmentedWrite(bridge_close_mode_t mode, bridge_ack_time_t timing
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
         tunnelNextUpstreamInit(fixture->prev, fixture->line);
     }
-    struct tcp_pcb *pcb  = ctpAttachTestPcb(fixture, 0);
-    ctp_lstate_t   *ls   = lineGetState(fixture->line, fixture->ctp);
     ctp_netif_ctx_t ctx  = {.engine = fixture->engine, .tunnel = fixture->ctp};
     write_peer_t    peer = {0};
-    enterEngine();
-    ls->netif_ctx = &ctx;
-    ls->connected = true;
-    attachWritePeer(&peer, &ctx.netif, pcb);
-    ls->flow_key = (ctp_flow_key_t) {.local_addr_network  = ip_2_ip4(&pcb->local_ip)->addr,
-                                     .remote_addr_network = ip_2_ip4(&pcb->remote_ip)->addr,
-                                     .local_port          = pcb->local_port,
-                                     .remote_port         = pcb->remote_port,
-                                     .protocol            = IP_PROTO_TCP};
-    twfRequire(ctpFlowRegister(fixture->ctp, ls, pcb, IP_PROTO_TCP), "CTP flow registration failed");
-    leaveEngine();
-
-    g_submit_expectation = kCtpSubmitLive;
+    struct tcp_pcb *pcb  = ctpAttachWritePeer(fixture, &ctx, &peer);
+    ctp_lstate_t   *ls   = lineGetState(fixture->line, fixture->ctp);
     if (mode == kFullDrainInventory)
         twfRequire(ctpDrainBudgetReserve(ts, kCtpMaxDrainBytesTotal), "could not prefill the drain budget");
     for (unsigned i = 0; i < kWriteCount; ++i)
@@ -703,6 +710,130 @@ static void caseSegmentPressure(bridge_close_mode_t mode)
     ctpFixtureSetup(&fixture);
     fixture.ctp->onLineCleanup = observeWriteCleanup;
     runWriteCases(mode);
+    ctpFixtureTeardown(&fixture);
+}
+
+/* Drive the real return path, including routing and owner revalidation.
+ * The peer starts at sequence zero and consumes one sequence number for FIN. */
+static void returnWriteAck(ctp_fixture_t *fixture, uint32_t ack, uint16_t window, bool fin)
+{
+    ctp_tstate_t *ts  = tunnelGetState(fixture->ctp);
+    sbuf_t       *buf = bufferpoolGetSmallBuffer(fixture->env.pool);
+    sbufSetLength(buf, kWriteAckSize);
+    makeWriteAck(sbufGetMutablePtr(buf), fin ? 0 : 1, ack, window, fin);
+    tunnelDownstreamPayload(fixture->ctp, fixture->packet_line, buf);
+    twfRequire(ts->handoff_budget->entries == 1, "CTP dropped a closing flow's return packet");
+    // FIN queues the normal-line close behind the owner injection.
+    for (unsigned i = 0; i < 3; ++i)
+        discard wloopProcessEvents(fixture->env.loop, 0);
+    twfRequire(ts->handoff_budget->entries == 0, "CTP retained a closing flow's return packet");
+}
+
+/* Populate only the registry side of unrelated completed drains. Each
+ * retirement goes through the production ring, including its eviction rule. */
+static void cycleTombstones(tunnel_t *t, ctp_flow_key_t key)
+{
+    ctp_tstate_t *ts = tunnelGetState(t);
+    enterEngine();
+    for (unsigned i = 0; i < kCtpMaxTombstones; ++i)
+    {
+        key.local_port = (uint16_t) (10000 + i);
+        rwlockWriteLock(&ts->flows_lock);
+        const ctp_flow_entry_t entry = {
+            .generation = ++ts->next_generation, .protocol = IP_PROTO_TCP, .draining = true};
+        twfRequire(ctp_flow_map_t_insert(&ts->flows, key, entry).inserted, "duplicate retirement in CTP fixture");
+        rwlockWriteUnlock(&ts->flows_lock);
+        ctpFlowRetireDrainLocked(t, &key, entry.generation, true);
+    }
+    leaveEngine();
+    twfRequire(ts->tomb_count == kCtpMaxTombstones, "CTP fixture failed to fill the retirement ring");
+}
+
+typedef enum
+{
+    kPeerClosesFirst,
+    kSimultaneousClose,
+    kWindowStaysClosed
+} closing_route_t;
+
+static void caseClosingRoute(closing_route_t mode)
+{
+    const bool local_first = mode == kSimultaneousClose;
+    twfSetCase(local_first ? "CTP preserves simultaneous close routing under tombstone pressure"
+                           : "CTP preserves a peer-first close under tombstone pressure");
+    if (mode == kWindowStaysClosed)
+        twfSetCase("CTP expires an unacknowledged upload after peer FIN");
+    ctp_fixture_t fixture;
+    ctpFixtureSetup(&fixture);
+    openWritePeerMessages();
+    ctp_netif_ctx_t      ctx        = {.engine = fixture.engine, .tunnel = fixture.ctp};
+    ctp_netif_ctx_t     *netifs[]   = {&ctx};
+    write_peer_t         peer       = {0};
+    struct tcp_pcb      *pcb        = ctpAttachWritePeer(&fixture, &ctx, &peer);
+    ctp_tstate_t        *ts         = tunnelGetState(fixture.ctp);
+    ctp_lstate_t        *ls         = lineGetState(fixture.line, fixture.ctp);
+    const ctp_flow_key_t key        = ls->flow_key;
+    const uint64_t       generation = ls->generation;
+    fixture.ctp->fnPayloadD         = ctpTunnelDownstreamPayload;
+    ts->handoff_budget              = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
+    twfRequire(ts->handoff_budget != NULL, "CTP handoff budget unavailable");
+    ts->source_ip.addr = key.local_addr_network;
+    ts->netifs         = netifs;
+    ctx.added          = true;
+    enterEngine();
+    // Use the advertised window as the only gate on this synthetic peer.
+    twfRequire(tcp_set_congestion_control(pcb, TCP_CC_CLASSIC) == ERR_OK, "could not select classic TCP");
+    pcb->snd_wnd = 0;
+    leaveEngine();
+    write_clock_ms = __real_getHRTimeUs() / 1000U + 1;
+    lineRef(fixture.line);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, sendBuffer(&fixture, 0, kWriteTotal));
+    twfRequire(! peer.received && ! tunnelInputBytes(fixture.ctp, fixture.line, true),
+               "CTP upload did not fit entirely in the closed-window TCP queue");
+    if (local_first)
+        tunnelCloseFrom(fixture.prev, fixture.line);
+    returnWriteAck(&fixture, 0, 0, true);
+    twfRequire(fixture.owner_finish_calls == ! local_first && ! peer.received && ! peer.finished,
+               "CTP reflected Finish or sent through a closed window");
+    twfReleaseObservedLine(fixture.line);
+    fixture.line = NULL;
+
+    if (mode == kWindowStaysClosed)
+    {
+        peer.expect_reset = true;
+        enterEngine();
+        write_clock_ms += kCtpCloserPeerCloseTimeoutMs - 1;
+        tcp_slowtmr();
+        twfRequire(ts->drain_count == 1 && ! peer.resets, "CTP aborted before the close deadline");
+        ++write_clock_ms;
+        tcp_slowtmr();
+        leaveEngine();
+        twfRequire(peer.resets == 1 && ! peer.finished && ! ctpFlowStillOwns(fixture.ctp, &key, generation, 0),
+                   "CTP missed the close deadline or kept a failed upload routable");
+    }
+    else
+    {
+        cycleTombstones(fixture.ctp, key);
+        twfRequire(ctpFlowStillOwns(fixture.ctp, &key, generation, 0), "CTP evicted the route for unsent data");
+        returnWriteAck(&fixture, 0, TCP_MSS, false);
+        twfRequire(peer.received == TCP_MSS && ! peer.finished, "CTP ignored the reopened window");
+        returnWriteAck(&fixture, peer.received, UINT16_MAX, false);
+        twfRequire(peer.received == kWriteTotal && peer.finished && ! peer.resets && ts->drain_count == 1,
+                   "CTP lost data, FIN or routing before the last payload ACK");
+        returnWriteAck(&fixture, peer.received + 1, UINT16_MAX, false);
+        twfRequire(! peer.resets && ctp_flow_map_t_size(&ts->flows) == ts->tomb_count &&
+                       ctpFlowStillOwns(fixture.ctp, &key, generation, 0),
+                   "CTP did not retire the acknowledged upload gracefully");
+    }
+    write_clock_ms = 0;
+    twfRequire(! ctx.drains && ! ts->drain_count && ! ts->drain_bytes, "CTP leaked a closer");
+    enterEngine();
+    netif_remove(&ctx.netif);
+    leaveEngine();
+    twfRequire(ctpTcpPcbUsed() == 0, "CTP leaked the closing PCB");
+    ts->netifs = NULL;
+    ctpDestroyLwipResources(fixture.ctp);
+    closeWritePeerMessages();
     ctpFixtureTeardown(&fixture);
 }
 
@@ -1307,6 +1438,9 @@ int main(void)
     caseOwnerRetryRefusalPublishesAndDrainsTerminalLine();
     caseRefusalWithoutOrderlyHandoffAborts();
     caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf();
+    caseClosingRoute(kPeerClosesFirst);
+    caseClosingRoute(kSimultaneousClose);
+    caseClosingRoute(kWindowStaysClosed);
 
     wwLwipEngineSharedCleanup();
     startLimitedStack();
