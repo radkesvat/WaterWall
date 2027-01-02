@@ -223,6 +223,21 @@ static line_t *fixtureAddUdpRemote(socks5server_close_fixture_t *fixture, hash_t
     return remote;
 }
 
+static line_t *fixtureAddAssociation(socks5server_close_fixture_t         *fixture,
+                                     udplistener_dynamic_endpoint_handle_t handle, uint16_t port)
+{
+    socks5server_tstate_t           *ts    = tunnelGetState(fixture->server);
+    const socks5server_assoc_entry_t entry = {
+        .assigned_port = port,
+        .user_handle   = userHandleEmpty(),
+        .control       = twfSocks5Control(fixture->prev, fixture->server, handle),
+    };
+    socks5server_assoc_map_t *map = &ts->worker_associations[handle.owner_wid];
+    twfRequire(socks5server_assoc_map_t_insert(map, handle.generation, entry).inserted,
+               "failed to register association");
+    return entry.control;
+}
+
 static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_on_init)
 {
     memoryZero(fixture, sizeof(*fixture));
@@ -254,17 +269,8 @@ static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_
                .get_line_info = providerGetDynamicLineInfo,
                .close         = providerCloseDynamicClient,
     };
-    socks5server_assoc_entry_t entry = {
-        .generation     = 1,
-        .owner_wid      = 0,
-        .dynamic_handle = {.owner_wid = 0, .generation = 1},
-        .assigned_port  = kSocks5ServerCloseListenerPort,
-        .user_handle    = userHandleEmpty(),
-        .active         = true,
-    };
-    entry.control = fixture->control = twfSocks5Control(fixture->prev, fixture->server, entry.dynamic_handle);
-    twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted,
-               "failed to register association");
+    const udplistener_dynamic_endpoint_handle_t handle = {.owner_wid = 0, .generation = 1};
+    fixture->control             = fixtureAddAssociation(fixture, handle, kSocks5ServerCloseListenerPort);
     fixture->client              = twfObservedLine(fixture->prev);
     const ip_addr_t    client_ip = fixtureIpv4("192.0.2.10");
     routing_context_t *route     = lineGetRoutingContext(fixture->client);
@@ -418,19 +424,10 @@ static void caseInactiveAssociationReplyClosesOnlyItsRemote(void)
     socks5server_close_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    socks5server_tstate_t           *ts                    = tunnelGetState(fixture.server);
-    const socks5server_assoc_entry_t unrelated_association = {
-        .generation     = 2,
-        .owner_wid      = 0,
-        .dynamic_handle = {.owner_wid = 0, .generation = 2},
-        .assigned_port  = kSocks5ServerCloseListenerPort + 1,
-        .user_handle    = userHandleEmpty(),
-        .active         = true,
-    };
-    twfRequire(socks5server_assoc_map_t_insert(&ts->worker_associations[0], 2, unrelated_association).inserted,
-               "failed to install unrelated UDP association sentinel");
+    const udplistener_dynamic_endpoint_handle_t other = {.owner_wid = 0, .generation = 2};
+    line_t *sibling = fixtureAddAssociation(&fixture, other, kSocks5ServerCloseListenerPort + 1);
 
-    socks5server_assoc_map_t_erase(&ts->worker_associations[0], 1);
+    discard        socks5serverDetachUdpAssociation(fixture.server, lineGetState(fixture.control, fixture.server));
     const uint32_t recycle_count_before = twfRecycleCount();
     sbuf_t        *payload              = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture.remote));
     sbufSetLength(payload, 1);
@@ -450,10 +447,12 @@ static void caseInactiveAssociationReplyClosesOnlyItsRemote(void)
     twfRequireEqualU32((uint32_t) socks5server_remote_map_t_size(&client_ls->udp_remote_lines),
                        0,
                        "late inactive-association reply left its remote registered on the client line");
-    socks5server_assoc_map_t_iter unrelated = socks5server_assoc_map_t_find(&ts->worker_associations[0], 2);
-    twfRequire(unrelated.ref != socks5server_assoc_map_t_end(&ts->worker_associations[0]).ref &&
-                   unrelated.ref->second.active,
+    const socks5server_assoc_entry_t *unrelated = socks5serverFindWorkerAssociation(fixture.server, other);
+    twfRequire(unrelated && unrelated->control == sibling && lineCanStartWork(sibling, fixture.server),
                "late inactive-association reply touched an unrelated live association");
+    discard socks5serverDetachUdpAssociation(fixture.server, lineGetState(sibling, fixture.server));
+    tunnelCloseFrom(fixture.prev, sibling);
+    twfReleaseObservedLine(sibling);
     twfRequire(lineIsAlive(fixture.client) && ! lineIsAlive(fixture.remote),
                "late inactive-association reply retired the wrong line");
     twfRequireNoLeakedBuffers();

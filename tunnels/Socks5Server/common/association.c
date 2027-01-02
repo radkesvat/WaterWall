@@ -3,89 +3,54 @@
 #include "AuthenticationClient/interface.h"
 #include "loggers/network_logger.h"
 
-socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t *t, wid_t wid, uint64_t generation)
+const socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t                             *t,
+                                                                    udplistener_dynamic_endpoint_handle_t handle)
 {
     assert(t != NULL);
-    if (generation == 0)
-    {
-        return NULL;
-    }
-    socks5server_tstate_t *ts = tunnelGetState(t);
-    if (ts->worker_associations == NULL || wid >= ts->workers_count || ! currentThreadOwnsWorker(wid))
+    const socks5server_tstate_t *ts  = tunnelGetState(t);
+    const wid_t                  wid = handle.owner_wid;
+    if (! udplistenerDynamicEndpointHandleIsValid(handle) || ! ts->worker_associations || wid >= ts->workers_count ||
+        ! currentThreadOwnsWorker(wid))
     {
         return NULL;
     }
 
-    socks5server_assoc_map_t     *map = &ts->worker_associations[wid];
-    socks5server_assoc_map_t_iter it  = socks5server_assoc_map_t_find(map, generation);
-    if (it.ref == socks5server_assoc_map_t_end(map).ref)
-    {
-        return NULL;
-    }
-    return &it.ref->second;
+    const socks5server_assoc_map_t_value *item =
+        socks5server_assoc_map_t_get(&ts->worker_associations[wid], handle.generation);
+    return item ? &item->second : NULL;
 }
 
-bool socks5serverAssociationIsActive(tunnel_t *t, wid_t wid, udplistener_dynamic_endpoint_handle_t handle,
-                                     uint16_t assigned_port, socks5server_assoc_entry_t **entry_out)
+const socks5server_assoc_entry_t *socks5serverFindActiveAssociation(tunnel_t *t, line_t *client,
+                                                                    udplistener_dynamic_endpoint_handle_t handle)
 {
-    if (entry_out != NULL)
+    const uint16_t port = lineGetRoutingContext(client)->local_listener_port;
+    if (handle.owner_wid != lineGetWID(client) || port == 0)
     {
-        *entry_out = NULL;
+        return NULL;
     }
 
-    if (! udplistenerDynamicEndpointHandleIsValid(handle) || handle.owner_wid != wid || assigned_port == 0)
+    const socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, handle);
+    if (! entry || entry->assigned_port != port || ! tunnelDispatchAdmitCallback(entry->control, t))
     {
-        return false;
+        return NULL;
     }
-
-    socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, wid, handle.generation);
-    if (entry == NULL || ! entry->active || entry->owner_wid != wid || entry->generation != handle.generation ||
-        ! udplistenerDynamicEndpointHandleEquals(entry->dynamic_handle, handle) ||
-        entry->assigned_port != assigned_port || ! tunnelDispatchAdmitCallback(entry->control, t))
-    {
-        return false;
-    }
-
-    if (entry_out != NULL)
-    {
-        *entry_out = entry;
-    }
-    return true;
+    return entry;
 }
 
-bool socks5serverValidateUdpClientAssociation(tunnel_t *t, line_t *l, socks5server_lstate_t *ls,
-                                              bool validate_provider_metadata)
+/* Validate the provider's metadata at Init and again on first ingress. */
+udplistener_dynamic_endpoint_handle_t socks5serverUdpClientHandle(tunnel_t *t, line_t *client)
 {
-    assert(t != NULL && l != NULL && ls != NULL && lineIsOnCurrentWorker(l));
-
-    const wid_t    wid        = lineGetWID(l);
-    const uint16_t local_port = lineGetRoutingContext(l)->local_listener_port;
-    if (! socks5serverAssociationIsActive(t, wid, ls->dynamic_handle, local_port, NULL))
-    {
-        return false;
-    }
-
-    if (! validate_provider_metadata)
-    {
-        return true;
-    }
-
-    socks5server_tstate_t *ts = tunnelGetState(t);
-    if (ts->dynamic_provider.instance == NULL || ts->dynamic_provider.get_line_info == NULL)
-    {
-        return false;
-    }
-
+    const socks5server_tstate_t          *ts       = tunnelGetState(t);
+    const udplistener_dynamic_provider_t *provider = &ts->dynamic_provider;
     udplistener_dynamic_line_info_t info = {0};
-    if (! ts->dynamic_provider.get_line_info(ts->dynamic_provider.instance, l, &info) || ! info.is_dynamic ||
-        info.expected_wid != wid || info.generation != ls->dynamic_handle.generation ||
-        ! udplistenerDynamicEndpointHandleEquals(info.handle, ls->dynamic_handle) ||
-        info.bound_local_port != local_port)
+    if (! provider->instance || ! provider->get_line_info ||
+        ! provider->get_line_info(provider->instance, client, &info) || ! info.is_dynamic ||
+        info.expected_wid != lineGetWID(client) || info.generation != info.handle.generation ||
+        info.bound_local_port != lineGetRoutingContext(client)->local_listener_port)
     {
-        return false;
+        return (udplistener_dynamic_endpoint_handle_t) {0};
     }
-
-    return true;
+    return info.handle;
 }
 
 /* The provider terminal callback runs after invalidating its handle. It can
@@ -93,8 +58,8 @@ bool socks5serverValidateUdpClientAssociation(tunnel_t *t, line_t *l, socks5serv
  * before asking WW to settle its control, even before first ingress. */
 static void providerRetired(tunnel_t *t, udplistener_dynamic_endpoint_handle_t handle)
 {
-    socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, handle.owner_wid, handle.generation);
-    if (! entry || ! udplistenerDynamicEndpointHandleEquals(entry->dynamic_handle, handle))
+    const socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, handle);
+    if (! entry)
         return;
     line_t                *control = entry->control;
     socks5server_lstate_t *ls      = lineGetState(control, t);
@@ -191,15 +156,11 @@ bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handl
     const char *src_password = lineGetAuthenticatedPassword(l);
 
     socks5server_assoc_entry_t entry = {
-        .generation     = res.handle.generation,
-        .owner_wid      = wid,
-        .dynamic_handle = res.handle,
-        .assigned_port  = res.bound_local_port,
-        .user_handle    = *user_handle,
-        .auth_username  = src_username != NULL ? stringDuplicate(src_username) : NULL,
-        .auth_password  = src_password != NULL ? stringDuplicate(src_password) : NULL,
-        .control        = l,
-        .active         = false,
+        .assigned_port = res.bound_local_port,
+        .user_handle   = *user_handle,
+        .auth_username = src_username != NULL ? stringDuplicate(src_username) : NULL,
+        .auth_password = src_password != NULL ? stringDuplicate(src_password) : NULL,
+        .control       = l,
     };
 
     socks5server_assoc_map_t *map = &ts->worker_associations[wid];
@@ -210,16 +171,12 @@ bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handl
         return false;
     }
 
-    socks5server_assoc_map_t_iter it = socks5server_assoc_map_t_find(map, res.handle.generation);
-    assert(it.ref != socks5server_assoc_map_t_end(map).ref);
-    it.ref->second.active = true;
-    ls->dynamic_handle    = res.handle;
-
+    /* Publish both ends before activation can admit input. Do not retain
+     * an iterator across the call into the provider. */
+    ls->dynamic_handle = res.handle;
     if (! ts->dynamic_provider.activate(ts->dynamic_provider.instance, res.handle))
     {
-        ls->dynamic_handle = (udplistener_dynamic_endpoint_handle_t) {0};
-        socks5serverAssocEntryFreeCreds(&it.ref->second);
-        socks5server_assoc_map_t_erase_at(map, it);
+        discard socks5serverDetachUdpAssociation(t, ls);
         ts->dynamic_provider.close(ts->dynamic_provider.instance, res.handle);
         return false;
     }
@@ -247,8 +204,7 @@ udplistener_dynamic_endpoint_handle_t socks5serverDetachUdpAssociation(tunnel_t 
 
     socks5server_assoc_map_t     *map = &ts->worker_associations[handle.owner_wid];
     socks5server_assoc_map_t_iter it  = socks5server_assoc_map_t_find(map, handle.generation);
-    if (it.ref != socks5server_assoc_map_t_end(map).ref &&
-        udplistenerDynamicEndpointHandleEquals(it.ref->second.dynamic_handle, handle))
+    if (it.ref != socks5server_assoc_map_t_end(map).ref)
     {
         socks5serverAssocEntryFreeCreds(&it.ref->second);
         socks5server_assoc_map_t_erase_at(map, it);

@@ -43,9 +43,9 @@ void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     socks5serverRequireCurrentLineWorker(l, "UDP client payload");
 
     buffer_pool_t *const client_pool = lineGetBufferPool(l);
-    const bool           association_valid =
-        socks5serverValidateUdpClientAssociation(t, l, ls, ! ls->udp_first_payload_validated);
-    if (! association_valid)
+    if (! socks5serverFindActiveAssociation(t, l, ls->dynamic_handle) ||
+        (! ls->udp_first_payload_validated &&
+         ! udplistenerDynamicEndpointHandleEquals(socks5serverUdpClientHandle(t, l), ls->dynamic_handle)))
     {
         bufferpoolReuseBuffer(client_pool, buf);
         socks5serverRejectUdpClientLine(t, l);

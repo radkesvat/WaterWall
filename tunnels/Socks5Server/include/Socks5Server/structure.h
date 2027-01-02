@@ -33,18 +33,16 @@ static inline bool socks5serverRemoteKeyEqual(socks5server_remote_key_t *const *
 #endif
 #include "stc/hmap.h"
 
+/* Membership in worker_associations[owner_wid] under generation publishes
+ * the association. Together these keys are the complete provider handle. */
 typedef struct socks5server_assoc_entry_s
 {
-    uint64_t                              generation;
-    wid_t                                 owner_wid;
-    udplistener_dynamic_endpoint_handle_t dynamic_handle;
-    uint16_t                              assigned_port;
-    user_handle_t                         user_handle;
-    char                                 *auth_username; // raw SOCKS5 username, owned (NULL if none)
-    char                                 *auth_password; // raw SOCKS5 password, owned (NULL if none)
+    uint16_t      assigned_port;
+    user_handle_t user_handle;
+    char         *auth_username; // raw SOCKS5 username, owned (NULL if none)
+    char         *auth_password; // raw SOCKS5 password, owned (NULL if none)
     // Borrowed on this worker only until control cleanup removes this generation.
     line_t *control;
-    bool    active;
 } socks5server_assoc_entry_t;
 
 #define i_type socks5server_assoc_map_t   // NOLINT

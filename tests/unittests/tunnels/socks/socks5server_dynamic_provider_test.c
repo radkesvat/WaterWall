@@ -1,8 +1,9 @@
 /*
  * Covers: socks5server dynamic provider; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Cases: testUdpAssociateSuccessFlow, testExpiredControl, testUdpClientDynamicLineValidation,
- * testValidUdpClientAssociationOnNonzeroWorker, testUdpAssociateRejectsForeignPeerHint,
+ * Cases: testUdpAssociateSuccessFlow, testUdpAssociateActivationFailure, testExpiredControl,
+ * testUdpClientDynamicLineValidation, testValidUdpClientAssociationOnNonzeroWorker,
+ * testUdpAssociateRejectsForeignPeerHint,
  * testWrongWorkerCallbacksAbortBeforeLineStateAccess, testUdpReplyReentry
  * CTest: waterwall.socks5server_dynamic_provider_unit
  */
@@ -65,8 +66,12 @@ static bool mockOpen(tunnel_t *instance, wid_t worker_wid, const udplistener_dyn
 
 static bool mockActivate(tunnel_t *instance, udplistener_dynamic_endpoint_handle_t handle)
 {
-    (void) handle;
     dynamic_mock_provider_t *mock = *(dynamic_mock_provider_t **) tunnelGetState(instance);
+    const socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(mock->owner, handle);
+    twfRequire(entry && entry->control, "activation preceded association publication");
+    const socks5server_lstate_t *ls = lineGetState(entry->control, mock->owner);
+    twfRequire(udplistenerDynamicEndpointHandleEquals(ls->dynamic_handle, handle),
+               "activation preceded control handle publication");
     ++mock->activate_calls;
     return ! mock->activate_should_fail;
 }
@@ -74,6 +79,9 @@ static bool mockActivate(tunnel_t *instance, udplistener_dynamic_endpoint_handle
 static void mockClose(tunnel_t *instance, udplistener_dynamic_endpoint_handle_t handle)
 {
     dynamic_mock_provider_t *mock = *(dynamic_mock_provider_t **) tunnelGetState(instance);
+    if (mock->owner)
+        twfRequire(! socks5serverFindWorkerAssociation(mock->owner, handle),
+                   "provider close preceded association removal");
     ++mock->close_calls;
     mock->last_closed_handle = handle;
 }
@@ -137,12 +145,11 @@ static input_result_t clientPeerPayloadD(tunnel_t *t, line_t *l, input_t *input)
             udplistener_dynamic_endpoint_handle_t stale = ls->dynamic_handle;
             ++stale.generation;
             provider->on_retire(provider->owner, stale);
-            twfRequire(! l->aborting &&
-                           socks5serverFindWorkerAssociation(test->server, 0, ls->dynamic_handle.generation),
+            twfRequire(! l->aborting && socks5serverFindWorkerAssociation(test->server, ls->dynamic_handle),
                        "a stale provider callback retired the live control");
             udplistener_dynamic_endpoint_handle_t handle = ls->dynamic_handle;
             provider->on_retire(provider->owner, handle);
-            twfRequire(l->aborting && ! socks5serverFindWorkerAssociation(test->server, 0, handle.generation),
+            twfRequire(l->aborting && ! socks5serverFindWorkerAssociation(test->server, handle),
                        "terminal endpoint loss left control admission open before first ingress");
             provider->on_retire(provider->owner, handle);
         }
@@ -159,6 +166,21 @@ static void clientPeerFinishD(tunnel_t *t, line_t *l)
     test_env_t *test = *(test_env_t **) tunnelGetState(t);
     (void) l;
     ++test->client_finish_calls;
+}
+
+static line_t *createControlLine(test_env_t *test, uint16_t peer_port)
+{
+    const socks5server_tstate_t *ts   = tunnelGetState(test->server);
+    line_t                      *line = twfObservedLine(test->client_peer);
+    addresscontextSetIpPortProtocol(lineGetSourceAddressContext(line), &ts->udp_reply_ip, peer_port, IP_PROTO_TCP);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
+    user_handle_t empty_handle = userHandleEmpty();
+    lineAddUser(line, &empty_handle, NULL, NULL);
+
+    tunnelNextUpstreamInit(test->client_peer, line);
+    twfRequire(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == kAddressContextTransportTcp,
+               "a flexible offer on a TCP control line must become TCP");
+    return line;
 }
 
 static void setupTestEnv(test_env_t *test)
@@ -180,7 +202,6 @@ static void setupTestEnv(test_env_t *test)
 
     tunnel_t *path[]   = {test->client_peer, test->server};
     test->chain        = twfChainCreate(path, ARRAY_SIZE(path), false);
-    test->control_line = twfObservedLine(test->client_peer);
 
     socks5server_tstate_t *ts = tunnelGetState(test->server);
     ts->allow_connect         = true;
@@ -201,16 +222,7 @@ static void setupTestEnv(test_env_t *test)
     };
     ts->udp_reply_ip = (ip_addr_t) {.type = IPADDR_TYPE_V4, .u_addr.ip4 = {.addr = 0x0100007F}}; // 127.0.0.1
 
-    addresscontextSetIpPortProtocol(
-        lineGetSourceAddressContext(test->control_line), &ts->udp_reply_ip, 12345, IP_PROTO_TCP);
-    addresscontextSetTransportOffer(lineGetDestinationAddressContext(test->control_line), kAddressContextTransportBoth);
-    user_handle_t empty_handle = userHandleEmpty();
-    lineAddUser(test->control_line, &empty_handle, NULL, NULL);
-
-    tunnelNextUpstreamInit(test->client_peer, test->control_line);
-    twfRequire(addresscontextGetTransportOffer(lineGetDestinationAddressContext(test->control_line)) ==
-                   kAddressContextTransportTcp,
-               "a flexible offer on a TCP control line must become TCP");
+    test->control_line = createControlLine(test, 12345);
 }
 
 static void teardownTestEnv(test_env_t *test)
@@ -275,12 +287,8 @@ static void testUdpAssociateSuccessFlow(void)
     twfRequireEqualU32(ls->phase, kSocks5ServerPhaseUdpControl, "phase must be kSocks5ServerPhaseUdpControl");
     twfRequire(ls->dynamic_handle.generation > 0, "dynamic_handle generation must be set");
 
-    socks5server_assoc_entry_t *entry =
-        socks5serverFindWorkerAssociation(test.server, 0, ls->dynamic_handle.generation);
-    twfRequire(entry != NULL, "association entry must exist in worker association map");
-    twfRequire(entry->active, "association entry must be active after provider activation");
-    twfRequire(udplistenerDynamicEndpointHandleEquals(entry->dynamic_handle, ls->dynamic_handle),
-               "association entry handle must match control state");
+    const socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(test.server, ls->dynamic_handle);
+    twfRequire(entry && entry->control == test.control_line, "control handle did not identify its association");
     twfRequireEqualU32(entry->assigned_port, 25000, "assigned_port mismatch");
 
     // Close control line and verify dynamic endpoint cleanup
@@ -303,17 +311,50 @@ static line_t *createUdpIngressLine(test_env_t *test, uint16_t peer_port)
     return l;
 }
 
+static void requestUdpAssociation(test_env_t *test, line_t *line)
+{
+    const uint8_t request[] = {5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+    sbuf_t       *buf       = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbufSetLength(buf, sizeof(request));
+    memoryCopy(sbufGetMutablePtr(buf), request, sizeof(request));
+    tunnelNextUpstreamPayload(test->client_peer, line, buf);
+}
+
+static void testUdpAssociateActivationFailure(void)
+{
+    twfSetCase("socks5server removes only the refused UDP association before provider close");
+    test_env_t test;
+    setupTestEnv(&test);
+    requestUdpAssociation(&test, test.control_line);
+    const socks5server_lstate_t                *sibling = lineGetState(test.control_line, test.server);
+    const udplistener_dynamic_endpoint_handle_t live    = sibling->dynamic_handle;
+    twfRequire(live.generation == 1, "the first association did not activate");
+
+    line_t *refused                         = createControlLine(&test, 12346);
+    test.mock_provider.mock_port            = 25001;
+    test.mock_provider.activate_should_fail = true;
+    requestUdpAssociation(&test, refused);
+    twfRequire(test.mock_provider.activate_calls == 2 && test.mock_provider.close_calls == 1 &&
+                   test.mock_provider.last_closed_handle.generation == 2,
+               "activation refusal did not close its own endpoint exactly once");
+    twfRequire(! lineIsAlive(refused) && test.client_finish_calls == 1 && test.client_payload_calls == 4 &&
+                   sbufGetLength(test.last_received_payload) == 10 &&
+                   sbufGetRawPtr(test.last_received_payload)[1] == kSocks5ReplyGeneralFailure,
+               "activation refusal did not send one failure reply and finish its control");
+    twfReleaseObservedLine(refused);
+    const socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(test.server, live);
+    twfRequire(entry && entry->control == test.control_line && lineCanStartWork(test.control_line, test.server),
+               "activation refusal retired the sibling association");
+    teardownTestEnv(&test);
+}
+
 static void testExpiredControl(void)
 {
     twfSetCase("a published UDP endpoint rejects new ingress after its TCP control deadline");
     twfSetTimeMS(twfRealTimeMS());
     test_env_t test;
     setupTestEnv(&test);
-    const uint8_t request[] = {5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
-    sbuf_t       *buf       = bufferpoolGetSmallBuffer(lineGetBufferPool(test.control_line));
-    sbufSetLength(buf, sizeof(request));
-    memoryCopy(sbufGetMutablePtr(buf), request, sizeof(request));
-    tunnelNextUpstreamPayload(test.client_peer, test.control_line, buf);
+    requestUdpAssociation(&test, test.control_line);
     const socks5server_lstate_t *control = lineGetState(test.control_line, test.server);
     twfRequire(control->phase == kSocks5ServerPhaseUdpControl && test.mock_provider.activate_calls == 1,
                "UDP control fixture did not publish an endpoint");
@@ -339,6 +380,17 @@ static void testExpiredControl(void)
     twfSetTimeMS(0);
 }
 
+static void requireRejectedMetadata(test_env_t *test, uint16_t port, const char *reason)
+{
+    line_t *line                                     = createUdpIngressLine(test, 30006);
+    lineGetRoutingContext(line)->local_listener_port = port;
+    tunnelNextUpstreamInit(test->client_peer, line);
+    const socks5server_lstate_t *ls = lineGetState(line, test->server);
+    twfRequire(ls->kind == kSocks5ServerLineKindRejected, reason);
+    tunnelCloseFrom(test->client_peer, line);
+    twfReleaseObservedLine(line);
+}
+
 static void testUdpClientDynamicLineValidation(void)
 {
     twfSetCase("socks5server validates dynamic UDP line info against worker-local associations");
@@ -349,19 +401,13 @@ static void testUdpClientDynamicLineValidation(void)
     socks5server_tstate_t     *ts    = tunnelGetState(test.server);
     uint64_t                   gen   = 42;
     socks5server_assoc_entry_t assoc = {
-        .generation     = gen,
-        .owner_wid      = 0,
-        .dynamic_handle = {.owner_wid = 0, .generation = gen},
-        .assigned_port  = 25000,
-        .user_handle    = userHandleEmpty(),
-        .auth_username  = NULL,
-        .auth_password  = NULL,
-        .control        = test.control_line,
-        .active         = true,
+        .assigned_port = 25000,
+        .user_handle   = userHandleEmpty(),
+        .control       = test.control_line,
     };
     socks5server_lstate_t *control = lineGetState(test.control_line, test.server);
     control->phase                 = kSocks5ServerPhaseUdpControl;
-    control->dynamic_handle        = assoc.dynamic_handle;
+    control->dynamic_handle        = (udplistener_dynamic_endpoint_handle_t) {.owner_wid = 0, .generation = gen};
     socks5server_assoc_map_t_insert(&ts->worker_associations[0], gen, assoc);
 
     // 1. Line with matching dynamic info
@@ -407,8 +453,21 @@ static void testUdpClientDynamicLineValidation(void)
     tunnelNextUpstreamInit(test.client_peer, valid_udp_line);
     valid_ls = lineGetState(valid_udp_line, test.server);
 
+    /* A matching handle alone never authorizes inconsistent provider metadata
+     * or a different listener port. Vary one condition at a time. */
+    test.mock_provider.mock_line_info.expected_wid = 1;
+    requireRejectedMetadata(&test, 25000, "a local handle masked a different expected worker");
+    test.mock_provider.mock_line_info.expected_wid = 0;
+    test.mock_provider.mock_line_info.generation   = gen + 1;
+    requireRejectedMetadata(&test, 25000, "a local handle masked a different provider generation");
+    test.mock_provider.mock_line_info.generation       = gen;
+    test.mock_provider.mock_line_info.bound_local_port = 25001;
+    requireRejectedMetadata(&test, 25000, "provider port disagreed with the listener");
+    requireRejectedMetadata(&test, 25001, "listener and provider used another association's port");
+
     // 2. Line with unknown / rogue generation
     line_t *rogue_udp_line            = createUdpIngressLine(&test, 30001);
+    lineGetRoutingContext(rogue_udp_line)->local_listener_port = 25000;
     test.mock_provider.mock_line_info = (udplistener_dynamic_line_info_t) {
         .is_dynamic       = true,
         .expected_wid     = 0,
@@ -571,14 +630,7 @@ static void testValidUdpClientAssociationOnNonzeroWorker(void)
     };
 
     const uint64_t                   generation  = 91;
-    socks5server_assoc_entry_t       association = {
-              .generation     = generation,
-              .owner_wid      = 1,
-              .dynamic_handle = {.owner_wid = 1, .generation = generation},
-              .assigned_port  = 25000,
-              .user_handle    = userHandleEmpty(),
-              .active         = true,
-    };
+    socks5server_assoc_entry_t       association = {.assigned_port = 25000, .user_handle = userHandleEmpty()};
     mock.mock_line_is_dynamic = true;
     mock.mock_line_info       = (udplistener_dynamic_line_info_t) {
               .is_dynamic       = true,
@@ -592,7 +644,7 @@ static void testValidUdpClientAssociationOnNonzeroWorker(void)
     tunnel_t       *path[] = {provider_tunnel, server};
     tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, 2);
     testWorkerBindWID(1);
-    association.control = twfSocks5Control(provider_tunnel, server, association.dynamic_handle);
+    association.control = twfSocks5Control(provider_tunnel, server, mock.mock_line_info.handle);
     twfRequire(socks5server_assoc_map_t_insert(&ts->worker_associations[1], generation, association).inserted,
                "failed to install nonzero-worker SOCKS association");
     line_t   *udp_line = twfObservedLine(provider_tunnel);
@@ -768,6 +820,7 @@ int main(void)
 {
     testUdpReplyReentry();
     testUdpAssociateSuccessFlow();
+    testUdpAssociateActivationFailure();
     testExpiredControl();
     testUdpClientDynamicLineValidation();
     testValidUdpClientAssociationOnNonzeroWorker();

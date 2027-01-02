@@ -177,16 +177,17 @@ static line_t *openClient(const char *source, uint16_t port)
     lineGetRoutingContext(ingress)->local_listener_port = port;
     lineGetRoutingContext(ingress)->peer_source_port    = port == 1080 ? 53142 : 53143;
     lineAddAuthenticatedCredentials(ingress, "previous", "value");
-    socks5server_assoc_entry_t entry = {.generation     = port,
-                                        .owner_wid      = 0,
-                                        .dynamic_handle = {.owner_wid = 0, .generation = port},
-                                        .assigned_port  = port,
-                                        .user_handle    = {.generation = 5, .user_id = 42},
-                                        .auth_username  = stringDuplicate("fixture"),
-                                        .auth_password  = stringDuplicate("test"),
-                                        .active         = true};
-    entry.control                    = twfSocks5Control(prev, server, entry.dynamic_handle);
-    twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, port, entry).inserted, "fixture association");
+    const udplistener_dynamic_endpoint_handle_t handle = {.owner_wid = 0, .generation = port};
+
+    const socks5server_assoc_entry_t entry = {
+        .assigned_port = port,
+        .user_handle   = {.generation = 5, .user_id = 42},
+        .auth_username = stringDuplicate("fixture"),
+        .auth_password = stringDuplicate("test"),
+        .control       = twfSocks5Control(prev, server, handle),
+    };
+    twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, handle.generation, entry).inserted,
+               "fixture association");
     tunnelNextUpstreamInit(prev, ingress);
     twfRequire(linePrefersOrdinaryReadUpstream(ingress) && linePrefersOrdinaryReadDownstream(ingress),
                "UDP client read preferences were not published during Init");
@@ -195,7 +196,8 @@ static line_t *openClient(const char *source, uint16_t port)
 
 static void closeControl(uint16_t port)
 {
-    line_t *control = socks5serverFindWorkerAssociation(server, 0, port)->control;
+    const udplistener_dynamic_endpoint_handle_t handle  = {.owner_wid = 0, .generation = port};
+    line_t                                     *control = socks5serverFindWorkerAssociation(server, handle)->control;
     tunnelCloseFrom(prev, control);
     twfReleaseObservedLine(control);
 }

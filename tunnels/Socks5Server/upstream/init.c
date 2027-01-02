@@ -43,32 +43,19 @@ void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
             return;
         }
 
-        socks5server_tstate_t          *ts         = tunnelGetState(t);
-        udplistener_dynamic_line_info_t info       = {0};
-        const wid_t                     wid        = lineGetWID(l);
-        const uint16_t                  local_port = lineGetRoutingContext(l)->local_listener_port;
-        socks5server_assoc_entry_t     *assoc      = NULL;
-        bool valid = ts->dynamic_provider.instance != NULL && ts->dynamic_provider.get_line_info != NULL;
-        if (valid)
-        {
-            valid = ts->dynamic_provider.get_line_info(ts->dynamic_provider.instance, l, &info);
-        }
-
-        valid = valid && info.is_dynamic && udplistenerDynamicEndpointHandleIsValid(info.handle) &&
-                info.expected_wid == wid && info.handle.owner_wid == wid && info.generation == info.handle.generation &&
-                info.bound_local_port != 0 && info.bound_local_port == local_port &&
-                socks5serverAssociationIsActive(t, wid, info.handle, info.bound_local_port, &assoc);
-        if (! valid)
+        const udplistener_dynamic_endpoint_handle_t handle = socks5serverUdpClientHandle(t, l);
+        const socks5server_assoc_entry_t           *assoc  = socks5serverFindActiveAssociation(t, l, handle);
+        if (! assoc)
         {
             socks5serverLinestateInitialize(lineGetState(l, t), t, l, kSocks5ServerLineKindRejected);
             LOGW("Socks5Server: rejected UDP ingress without an active local dynamic endpoint association on worker %u",
-                 (unsigned int) wid);
+                 (unsigned int) lineGetWID(l));
             return;
         }
 
         socks5server_lstate_t *ls = lineGetState(l, t);
         socks5serverLinestateInitialize(ls, t, l, kSocks5ServerLineKindUdpClient);
-        ls->dynamic_handle = info.handle;
+        ls->dynamic_handle = handle;
         lineAddUser(l, &assoc->user_handle, assoc->auth_username, assoc->auth_password);
         return;
     }

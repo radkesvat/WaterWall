@@ -241,9 +241,7 @@ static void remoteReuse(void)
     socks5server_lstate_t *ls = lineGetState(client, server);
     udplistener_dynamic_endpoint_handle_t handle       = {.owner_wid = 0, .generation = 1};
     lineGetRoutingContext(client)->local_listener_port = 1080;
-    socks5server_assoc_entry_t entry                   = {
-                          .generation = 1, .owner_wid = 0, .dynamic_handle = handle, .assigned_port = 1080, .active = true};
-    entry.control = twfSocks5Control(prev, server, entry.dynamic_handle);
+    socks5server_assoc_entry_t entry = {.assigned_port = 1080, .control = twfSocks5Control(prev, server, handle)};
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted,
                "fixture association insert");
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);

@@ -22,11 +22,11 @@ void                        socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5se
 void socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, input_t *input);
 void socks5serverCloseUdpRemoteLine(tunnel_t *t, line_t *remote_l);
 void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf);
-socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t *t, wid_t wid, uint64_t generation);
-bool socks5serverAssociationIsActive(tunnel_t *t, wid_t wid, udplistener_dynamic_endpoint_handle_t handle,
-                                     uint16_t assigned_port, socks5server_assoc_entry_t **entry_out);
-bool socks5serverValidateUdpClientAssociation(tunnel_t *t, line_t *l, socks5server_lstate_t *ls,
-                                              bool validate_provider_metadata);
+const socks5server_assoc_entry_t     *socks5serverFindWorkerAssociation(tunnel_t                             *t,
+                                                                        udplistener_dynamic_endpoint_handle_t handle);
+const socks5server_assoc_entry_t     *socks5serverFindActiveAssociation(tunnel_t *t, line_t *client,
+                                                                        udplistener_dynamic_endpoint_handle_t handle);
+udplistener_dynamic_endpoint_handle_t socks5serverUdpClientHandle(tunnel_t *t, line_t *client);
 void socks5serverRejectUdpClientLine(tunnel_t *t, line_t *client_l);
 udplistener_dynamic_endpoint_handle_t socks5serverDetachUdpAssociation(tunnel_t *t, socks5server_lstate_t *ls);
 /* ctx must be encodable when provided; NULL selects the IPv4 wildcard reply. */

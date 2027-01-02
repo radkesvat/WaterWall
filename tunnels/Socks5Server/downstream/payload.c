@@ -34,11 +34,7 @@ input_result_t socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input
         socks5server_lstate_t *client_ls = lineGetState(client_l, t);
         if (client_ls->kind != kSocks5ServerLineKindUdpClient ||
             ! udplistenerDynamicEndpointHandleEquals(client_ls->dynamic_handle, ls->dynamic_handle) ||
-            ! socks5serverAssociationIsActive(t,
-                                              lineGetWID(client_l),
-                                              client_ls->dynamic_handle,
-                                              lineGetRoutingContext(client_l)->local_listener_port,
-                                              NULL))
+            ! socks5serverFindActiveAssociation(t, client_l, client_ls->dynamic_handle))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
