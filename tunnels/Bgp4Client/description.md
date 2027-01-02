@@ -78,13 +78,16 @@ No other settings are currently parsed.
 
 ### Stream framing and lifecycle
 
-On the first upstream payload, the client prepends a synthetic BGP OPEN body before the application bytes, then wraps the result with:
+The first nonempty upstream delivery produces one or more frames. Only
+the first frame carries a synthetic OPEN body before application bytes.
+The client records OPEN admission after preparation succeeds and before
+handing off that frame. Each frame has the following format.
 
 ```text
 16-byte marker | 2-byte body length | 1-byte BGP type | body
 ```
 
-Later upstream payloads are wrapped with a random non-OPEN BGP type. Downstream payloads are parsed by the WaterWall stream input, validated for marker and length, stripped of marker, length, and type, then forwarded toward the previous tunnel.
+Each later upstream frame uses a random type from `2` through `5`. Downstream payloads are parsed by the WaterWall stream input, validated for marker and length, stripped of marker, length, and type, then forwarded toward the previous tunnel.
 
 The body length is encoded in network byte order and covers the BGP type byte plus body bytes. `settings.password` is accepted but ignored; it provides neither encryption nor authentication.
 
@@ -106,21 +109,26 @@ Source-backed metadata:
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `39` bytes |
 
-Both directions accept ordinary buffers, private-pipe splice buffers, and mixed
-fragments. A fitting delivery is framed in place using reserved left padding
-(39 bytes for the client, 19 for the server), including any existing resident
-prefix. Larger outgoing deliveries are prepared as complete batches of separate
-frame buffers before any callback; pipe creation or transfer pressure selects complete
-ordinary best-fit fallback for the affected frame. There is no whole-delivery
-ordinary aggregate.
+Both directions accept ordinary buffers, private-pipe splice buffers and mixed
+fragments. For a single frame, the encoder reuses the buffer when it has room
+for the header and its queue charge fits within 2 MiB. Otherwise it obtains
+suitable storage. The client reserves 39 bytes of left padding and the server
+reserves 19.
+
+For larger deliveries the encoder prepares all frames in separate buffers.
+If a pipe is unavailable or runs out of space, it finishes that frame in
+ordinary storage. The whole batch must fit the 8 MiB charge limit before
+the first handoff. The encoder then copies any frame whose buffer exceeds
+2 MiB of queue charge into smaller storage before sending it. Even one byte
+left for the final frame can retain a large allocation.
 
 The decoder reads the 19-byte marker, length and type and forwards available
 application body bytes incrementally. The server first gathers and validates the
 ten fixed OPEN bytes, then consumes at most 255 optional bytes before releasing
-application bytes. The remaining application's representation is preserved. The
+application bytes. The body can remain pipe-backed when feasible. The
 client generates 3–10 optional bytes and subtracts the actual OPEN overhead from
-its first frame's payload room. Empty deliveries emit nothing and do not consume
-OPEN state. Exactly one OPEN is admitted per client line.
+its first frame's payload room. Empty deliveries emit nothing and leave
+OPEN state unchanged. Only the client's first admitted frame carries OPEN.
 
 WaterWall holds incomplete headers in the line's shared input budget.
 The receiver tracks how many optional and application bytes are still due.
@@ -133,17 +141,19 @@ headers, and **8 MiB retained-buffer charge limit**. These limits are independen
 pools, pipe capacity, platform and `misc.splice`. The maximum complete wire frame
 is 65,553 bytes, and a non-OPEN frame carries at most 65,534 application bytes.
 
-A decoded frame can produce several Payload callbacks; frame boundaries are not
-application callback boundaries. If the connection ends during a frame, its
-already delivered application prefix stays delivered. Both nodes borrow the
-normal line and transform every payload, so neither can permanently bypass itself.
-WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
-Input submitted to a busy node stays in the worker FIFO until
-its turn. The decoder validates the header as soon as it has enough
+A decoded frame can produce several Payload callbacks. If the connection
+ends during a frame, its delivered prefix stays delivered. Both nodes
+borrow the normal line and keep framing active for its lifetime. WaterWall
+tracks pressure independently in each direction. Input submitted to a
+busy node waits in the line's queue until its turn.
+
+The decoder validates the header as soon as it has enough
 bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.
-A direct single frame needs no queue space.
+Rejected preparation emits no frames from that batch. A direct frame
+skips the batch budget. In both cases the receiver needs space for
+queued frames and their delivery records.
 
-Malformed data or insufficient storage for required bytes aborts the
-connection. WaterWall releases any unread input and canceled deliveries.
+Malformed data or refusal of required bytes at a budget limit aborts
+the connection. WaterWall releases any unread input and canceled deliveries.
 Splice support alone cannot guarantee zero-copy delivery or a throughput improvement.

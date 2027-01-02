@@ -27,6 +27,7 @@ static input_result_t captureWire(tunnel_t *t, line_t *l, input_t *input)
 {
     sbuf_t *buf = inputTake(input);
     discard t;
+    twfRequire(tunnelStreamBufferFits(buf), "BGP roundtrip frame exceeded the stream handoff limits");
     if (wire == NULL)
         wire = buf;
     else
@@ -308,6 +309,8 @@ static input_result_t fixtureReceive(tunnel_t *t, line_t *l, input_t *input)
     discard        t;
     bgp_fixture_t *f = active;
     twfRequire(t == (f->encode == f->client ? f->next : f->prev), "Payload direction reversed");
+    if (f->encode)
+        twfRequire(tunnelStreamBufferFits(b), "encoded BGP frame exceeded the stream handoff limits");
     ++f->deliveries;
     f->ordinary_deliveries += ! sbufIsSplice(b);
     f->last_buffer       = b;
@@ -581,6 +584,42 @@ static void testDirectRepresentations(void)
             fixtureEnd(&f);
         }
 }
+static void testDirectHandoffCharge(void)
+{
+    twfSetCase("BGP preserves an exact-fit frame and compacts oversized storage before a held receiver");
+    for (unsigned client = 0; client < 2; ++client)
+        for (unsigned oversized = 0; oversized < 2; ++oversized)
+        {
+            bgp_fixture_t f;
+            fixtureBegin(&f, client, true, 8192);
+            tunnel_t    *receiver = client ? f.next : f.prev;
+            const size_t limit    = kTunnelStreamHandoffCharge + tunnelQueuedEventSize();
+            twfRequire(lineTryRebindBudget(f.t, f.line, client, NULL, limit), "could not limit BGP receiver storage");
+            tunnelHoldInput(receiver, f.line, client);
+
+            /* Leave a cache-line-aligned payload capacity on both 64- and
+             * 128-byte cache lines. One more padding unit crosses the limit. */
+            const size_t   capacity = kTunnelStreamHandoffCharge - 256;
+            const uint16_t padding  = 256 - sizeof(sbuf_t) - kSbufAllocationAlignment + oversized * 32;
+            sbuf_t        *input    = twfTrackAcquired(sbufCreateWithPadding(capacity, padding));
+            twfRequire(sbufGetQueueCharge(input) == kTunnelStreamHandoffCharge + oversized * 32,
+                       "unexpected direct BGP allocation charge");
+            sbufSetLength(input, 1);
+            sbufWriteUI8(input, pattern(0));
+            fixtureSubmit(&f, input);
+            twfRequire(lineIsAlive(f.line) && ! f.deliveries && linePayloadParked(f.line, client) &&
+                           lineQueuedPayloadCount(f.line, client) == 1,
+                       "BGP failed to queue one bounded frame at the held receiver");
+            const size_t charge = lineQueuedCost(f.line, client).charge;
+            twfRequire(oversized ? charge < limit : charge == limit, "BGP compacted the wrong direct frame");
+            tunnelReleaseInput(receiver, f.line, client);
+            twfRequire(lineIsAlive(f.line) && f.deliveries == 1 && ! lineInputCost(f.line, client).charge,
+                       "BGP did not settle the held frame exactly once");
+            checkEncoded(&f, 1, false);
+            fixtureEnd(&f);
+        }
+}
+
 static void testDecodeFragments(void)
 {
     uint8_t bytes[65553];
@@ -1142,6 +1181,7 @@ int main(void)
         fixtureEnd(&f);
     }
     testDirectRepresentations();
+    testDirectHandoffCharge();
     testDecodeIdentity();
     testEncodeAdvisory();
     testDecodeFragments();

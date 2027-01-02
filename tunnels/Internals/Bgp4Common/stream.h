@@ -241,8 +241,8 @@ static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *in
     assert(overhead <= t->node->required_padding_left);
     if (sbufGetLength(input) <= kBgpMaxApplication - open_length)
     {
-        /* The idle direct single frame needs no queued-storage credit. */
-        input = sbufEnsureHeadroom(lineGetBufferPool(l), input, overhead);
+        /* A single frame skips batch admission but still needs a bounded handoff. */
+        input = tunnelStreamEnsureHeadroom(lineGetBufferPool(l), input, overhead);
         bgpPrepend(input, open, open_length);
         if (s->client)
             s->open = true;
@@ -260,8 +260,10 @@ static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *in
     if (s->client)
         s->open = true;
 
-    sbuf_t *frame;
-    while ((frame = bufferqueuePopFront(&output)) != NULL)
-        bgpSendOutput(t, l, s, frame);
+    /* Charge the original allocations during batch admission. A short
+     * final frame can still need compact storage for the handoff. */
+    static_assert((unsigned) kBgpMaxWireFrame <= kTunnelPayloadHandoffBytes, "one BGP frame must fit a handoff");
+    while (bufferqueueGetEntryCount(&output) != 0)
+        bgpSendOutput(t, l, s, tunnelPopStreamPiece(l, &output));
     bufferqueueDestroy(&output);
 }
