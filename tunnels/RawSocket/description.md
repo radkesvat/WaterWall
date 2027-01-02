@@ -100,10 +100,15 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   Opaque IPv4 receive policy: `prefix` (default), `peer`, `spread`, or `auto`.
   See the detailed `opaque-flow-mode` section below for selection and limitations.
 
-- `capture-ips` or `capture-ip` `(string or array of strings)`
-  Equivalent names for the IPv4 addresses or IPv4 CIDR ranges used by the capture device filter. Either key accepts one string or an array, and every array element becomes a capture range. `listen-ips` remains accepted as a compatibility alias with the same input shapes.
+- `capture-ips`, `capture-ip` or `listen-ips` `(string or array of strings)`
+  To capture packets, set one of these keys to an IPv4 source address such as
+  `"192.0.2.10"`, a CIDR range such as `"198.51.100.0/24"`, or an array of
+  those values. IPv6 entries are rejected.
 
-  Each value may be a single IPv4 address such as `"192.0.2.10"` or a CIDR range such as `"198.51.100.0/24"`. IPv6 entries are rejected. If no capture key is present, or the selected key contains an empty array, capture is disabled and `RawSocket` starts only its raw output device.
+  For **send-only mode**, omit all three keys. If a template requires a value,
+  set the key to `[]` or the exact lowercase string `"dummy"`. Either way,
+  `RawSocket` starts only the raw output device. `"dummy"` cannot appear
+  inside an array.
 
 - `dont-capture-protocols` `(array of integers)`
   IPv4 Protocol identifiers to leave out of capture, such as `1` for ICMP,
@@ -452,16 +457,12 @@ capture reader or cleanup thread is created.
 }
 ```
 
-For write-only packet injection, omit all capture-range keys:
+For a send-only node at the end of a packet chain, you can omit `settings` entirely.
 
 ```json
 {
   "name": "raw-output",
-  "type": "RawSocket",
-  "settings": {
-    "fragment-policy": "preserve-fragments",
-    "raw-device-name": "raw-out"
-  }
+  "type": "RawSocket"
 }
 ```
 

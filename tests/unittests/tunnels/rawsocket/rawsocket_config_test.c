@@ -1,7 +1,7 @@
 /*
  * Covers: rawsocket config.
- * Cases: testAliasesAcceptSingleAndArray, testMissingOrEmptyCaptureListEnablesWriteOnlyMode,
- * testSkipSysctlSetting, testInvalidCaptureElementIsRejected, testOutputMark,
+ * Cases: testAliasesAcceptSingleAndArray, testWriteOnlyCaptureSettings,
+ * testSkipSysctlSetting, testInvalidCaptureSettings, testOutputMark,
  * testProtocolExclusions, testMultiQueueSetting
  * CTest: waterwall.rawsocket_config_unit
  */
@@ -13,8 +13,8 @@
 
 static tunnel_t *createRawSocket(const char *settings_text, cJSON **settings_out)
 {
-    cJSON *settings = cJSON_Parse(settings_text);
-    require(settings != NULL, "failed to parse RawSocket test settings");
+    cJSON *settings = settings_text != NULL ? cJSON_Parse(settings_text) : NULL;
+    require(settings_text == NULL || settings != NULL, "failed to parse RawSocket test settings");
 
     node_t    node = {.node_settings_json = settings, .hash_next = 1};
     tunnel_t *t    = rawsocketCreate(&node);
@@ -84,12 +84,16 @@ static void testAliasesAcceptSingleAndArray(void)
     }
 }
 
-static void testMissingOrEmptyCaptureListEnablesWriteOnlyMode(void)
+static void testWriteOnlyCaptureSettings(void)
 {
     static const char *cases[] = {
+        NULL,
         "{\"raw-device-name\":\"writer-only\"}",
         "{\"capture-ips\":[]}",
         "{\"capture-ip\":[]}",
+        "{\"capture-ip\":\"dummy\"}",
+        "{\"capture-ips\":\"dummy\",\"capture-filter-mode\":\"source-ip\"}",
+        "{\"listen-ips\":\"dummy\"}",
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
@@ -129,13 +133,23 @@ static void testSkipSysctlSetting(void)
     destroyRawSocket(t, settings);
 }
 
-static void testInvalidCaptureElementIsRejected(void)
+static void testInvalidCaptureSettings(void)
 {
-    cJSON    *settings = NULL;
-    tunnel_t *t =
-        createRawSocket("{\"capture-filter-mode\":\"source-ip\",\"capture-ip\":[\"192.0.2.10\",42]}", &settings);
-    require(t == NULL, "RawSocket accepted a non-string capture range");
-    destroyRawSocket(t, settings);
+    static const char *cases[] = {
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ip\":[\"192.0.2.10\",42]}",
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ip\":\"Dummy\"}",
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ip\":\"dummy\\u0000suffix\"}",
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ips\\u0000suffix\":\"dummy\"}",
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ips\":[\"dummy\"]}",
+        "{\"capture-filter-mode\":\"source-ip\",\"capture-ips\":[\"192.0.2.10\",\"dummy\"]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        cJSON    *settings;
+        tunnel_t *t = createRawSocket(cases[i], &settings);
+        require(t == NULL, "RawSocket accepted an invalid capture setting");
+        destroyRawSocket(t, settings);
+    }
 }
 
 static void testMultiQueueSetting(void)
@@ -417,12 +431,12 @@ int main(void)
 {
     testCaseSet("rawsocket_config_test");
     testAliasesAcceptSingleAndArray();
-    testMissingOrEmptyCaptureListEnablesWriteOnlyMode();
+    testWriteOnlyCaptureSettings();
     testSkipSysctlSetting();
     testMultiQueueSetting();
     testOpaqueFlowModeSetting();
     testKernelQueueSettings();
-    testInvalidCaptureElementIsRejected();
+    testInvalidCaptureSettings();
     testOutputMark();
     testProtocolExclusions();
     testProtocolAllowlist();

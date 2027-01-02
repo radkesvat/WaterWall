@@ -84,11 +84,20 @@ static bool rawsocketLoadCaptureRanges(rawsocket_tstate_t *state, const cJSON *s
     {
         return true;
     }
+    if (! jsonObjectFieldStringsAreExact(settings, field_name))
+    {
+        LOGF("JSON Error: RawSocket->settings->%s must use exact strings without embedded NUL bytes", field_name);
+        return false;
+    }
 
     const bool is_array = cJSON_IsArray(ranges_json);
     int        range_count;
     if (cJSON_IsString(ranges_json) && ranges_json->valuestring != NULL)
     {
+        if (stringCompare(ranges_json->valuestring, "dummy") == 0)
+        {
+            return true;
+        }
         range_count = 1;
     }
     else if (is_array)
@@ -97,8 +106,8 @@ static bool rawsocketLoadCaptureRanges(rawsocket_tstate_t *state, const cJSON *s
     }
     else
     {
-        LOGF("JSON Error: RawSocket->settings->%s (string or array field) : expected an IPv4 address, IPv4 CIDR "
-             "range, or an array of them",
+        LOGF("JSON Error: RawSocket->settings->%s (string or array field) : expected \"dummy\", an IPv4 address "
+             "or CIDR range, or an array of addresses or ranges",
              field_name);
         return false;
     }
