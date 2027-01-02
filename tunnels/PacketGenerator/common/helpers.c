@@ -326,7 +326,7 @@ static void packetgeneratorReportTimerRearmFailure(packetgenerator_worker_state_
     }
 }
 
-static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, uint32_t delay_ms)
+static void packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, uint32_t delay_ms)
 {
     assert(delay_ms > 0 && ! slot->stopped);
 
@@ -337,16 +337,16 @@ static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, 
         {
             slot->stopped = true;
             packetgeneratorReportInitialTimerFailure(slot);
-            return false;
+            return;
         }
 
         weventSetUserData(slot->timer, slot);
-        return true;
+        return;
     }
 
     if (wtimerReset(slot->timer, delay_ms))
     {
-        return true;
+        return;
     }
 
     wtimer_t *timer = slot->timer;
@@ -354,42 +354,6 @@ static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, 
     weventSetUserData(timer, NULL);
     slot->stopped = true;
     packetgeneratorReportTimerRearmFailure(slot);
-    return false;
-}
-
-typedef enum
-{
-    kPacketGeneratorDeadlineReady,            // the deadline has passed, send now
-    kPacketGeneratorDeadlineWaiting,          // the timer will resume this worker
-    kPacketGeneratorDeadlineShutdownRequested // the timer failed, stop sending
-} packetgenerator_deadline_result_t;
-
-static packetgenerator_deadline_result_t packetgeneratorWaitUntilDeadline(packetgenerator_worker_state_t *slot,
-                                                                          uint32_t                        deadline_ms)
-{
-    packetgenerator_tstate_t *state      = tunnelGetState(slot->tunnel);
-    const uint64_t            now_ms     = packetgeneratorNowMs();
-    const uint64_t         elapsed_ms = (now_ms >= state->schedule_start_ms) ? (now_ms - state->schedule_start_ms) : 0;
-
-    if (deadline_ms <= elapsed_ms)
-    {
-        return kPacketGeneratorDeadlineReady;
-    }
-
-    const uint64_t remaining_ms_u64 = (uint64_t) deadline_ms - elapsed_ms;
-    const uint32_t remaining_ms     = (remaining_ms_u64 > UINT32_MAX) ? UINT32_MAX : (uint32_t) remaining_ms_u64;
-
-    /*
-     * Timer deadlines can fire a little early relative to our millisecond
-     * schedule. Re-arm the same one-shot timer against the shared monotonic
-     * start time so all workers stay aligned to the requested duration.
-     */
-    if (! packetgeneratorArmWorkerTimer(slot, (remaining_ms == 0U) ? 1U : remaining_ms))
-    {
-        return kPacketGeneratorDeadlineShutdownRequested;
-    }
-
-    return kPacketGeneratorDeadlineWaiting;
 }
 
 static void packetgeneratorSendReadyPackets(void *userdata)
@@ -419,18 +383,21 @@ static void packetgeneratorSendReadyPackets(void *userdata)
             return;
         }
 
-        const uint64_t current_index       = slot->next_packet_index;
-        const uint32_t current_deadline_ms = packetgeneratorGlobalDeadlineMs(state, current_index);
-        const uint8_t *packet_ptr          = NULL;
-        uint16_t       packet_len          = 0;
+        const uint64_t current_index = slot->next_packet_index;
+        const uint32_t deadline_ms   = packetgeneratorGlobalDeadlineMs(state, current_index);
+        const uint64_t now_ms        = packetgeneratorNowMs();
+        const uint64_t elapsed_ms    = now_ms >= state->schedule_start_ms ? now_ms - state->schedule_start_ms : 0;
 
-        // Both "waiting" and "shutdown requested" must stop this loop: only a
-        // reached deadline may resolve a packet view or advance the index.
-        if (packetgeneratorWaitUntilDeadline(slot, current_deadline_ms) != kPacketGeneratorDeadlineReady)
+        // A one-shot can fire early. Recheck the shared schedule and leave
+        // the packet queued whether the timer is armed or refused.
+        if (elapsed_ms < deadline_ms)
         {
+            packetgeneratorArmWorkerTimer(slot, (uint32_t) (deadline_ms - elapsed_ms));
             return;
         }
 
+        const uint8_t *packet_ptr = NULL;
+        uint16_t       packet_len = 0;
         packetgeneratorResolvePacketView(state, current_index, &packet_ptr, &packet_len);
 
         buffer_pool_t *pool = lineGetBufferPool(slot->line);

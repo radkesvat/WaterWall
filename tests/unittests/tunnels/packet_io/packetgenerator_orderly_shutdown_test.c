@@ -9,12 +9,9 @@
 /*
  * PacketGenerator deadline timer failure injection.
  *
- * The send loop paces itself against a shared monotonic schedule: when the next
- * packet's deadline has not arrived it arms a one-shot timer and returns. If
- * that timer cannot be created the worker can neither pace nor resume, so the
- * failure must request an orderly shutdown and stop the loop. The dangerous
- * regression is a timer failure being read as "the deadline arrived", which
- * would send every remaining packet as fast as the loop can spin.
+ * The worker waits for the next packet's deadline on a one-shot timer.
+ * If creation or reset fails, the worker must stop and request an orderly
+ * shutdown. The waiting packet stays queued.
  */
 #include "PacketGenerator/structure.h"
 
@@ -23,10 +20,11 @@
 #include "tunnel_dispatch.h"
 
 // ---------------------------------------------------------------------------
-// wtimerAdd injection
+// Deadline timer injection
 // ---------------------------------------------------------------------------
 
-static bool g_timer_fails               = false;
+static bool g_timer_add_fails           = false;
+static bool g_timer_reset_fails         = false;
 static bool g_timer_reset_requests_stop = false;
 
 wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
@@ -36,7 +34,7 @@ bool      __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
 
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat)
 {
-    if (g_timer_fails)
+    if (g_timer_add_fails)
     {
         return NULL;
     }
@@ -45,6 +43,11 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
 
 bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 {
+    if (g_timer_reset_fails)
+    {
+        g_timer_reset_fails = false;
+        return false;
+    }
     if (g_timer_reset_requests_stop)
     {
         g_timer_reset_requests_stop = false;
@@ -318,35 +321,46 @@ static void casePauseAndResume(bool stop)
 }
 
 // ---------------------------------------------------------------------------
-// Category B: the deadline timer cannot be created
+// Category B: the deadline timer cannot be created or reset
 // ---------------------------------------------------------------------------
 
-static void caseDeadlineTimerFailure(void)
+static void caseDeadlineTimerFailure(bool rearm)
 {
-    twfSetCase("packetgenerator deadline timer failure");
+    twfSetCase(rearm ? "packetgenerator deadline timer reset failure"
+                     : "packetgenerator deadline timer creation failure");
     tosResetProcessApi(true);
 
     packetgenerator_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    const uint32_t recycles_before = twfRecycleCount();
+    packetgenerator_worker_state_t *slot            = &fixture.worker_slots[0];
+    packetgenerator_tstate_t       *state           = tunnelGetState(fixture.sender);
+    const uint32_t                  timers_before   = fixture.env.loop->ntimers;
+    const uint32_t                  recycles_before = twfRecycleCount();
 
-    g_timer_fails = true;
+    g_timer_add_fails = ! rearm;
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
-    g_timer_fails = false;
+    g_timer_add_fails = false;
+
+    if (rearm)
+    {
+        // Fire the one-shot before the packet is due so its callback must reset it.
+        twfRequire(slot->timer != NULL, "the initial timer was not armed");
+        slot->timer->next_timeout = 0;
+        g_timer_reset_fails       = true;
+        discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(! g_timer_reset_fails, "the early callback did not attempt to reset the timer");
+    }
 
     tosRequireAcceptedRequest(1);
 
-    // A timer failure must never be read as "the deadline arrived": the queued
-    // packet stays queued and the worker never reports itself finished.
+    twfRequire(slot->stopped, "a timer failure must stop the worker");
+    twfRequire(slot->timer == NULL, "the failed timer slot must stay NULL");
+    twfRequireEqualU32((uint32_t) fixture.env.loop->ntimers, timers_before, "the loop retained a failed timer");
     twfRequireEqualU32(fixture.trace.next_payload, 0, "a timer failure must not send the pending packet");
+    twfRequireEqualU32((uint32_t) slot->next_packet_index, 1, "a timer failure must not advance next_packet_index");
     twfRequireEqualU32(
-        (uint32_t) fixture.worker_slots[0].next_packet_index, 1, "a timer failure must not advance next_packet_index");
-    twfRequireEqualU32(
-        (uint32_t) atomicLoadRelaxed(&((packetgenerator_tstate_t *) tunnelGetState(fixture.sender))->completed_workers),
-        0,
-        "a timer failure must not mark the worker complete");
-    twfRequire(fixture.worker_slots[0].timer == NULL, "the failed timer slot must stay NULL");
+        atomicLoadRelaxed(&state->completed_workers), 0, "a timer failure must not mark the worker complete");
     twfRequireEqualU32(twfRecycleCount() - recycles_before, 0, "no packet buffer may be allocated after the failure");
     twfRequireNoLeakedBuffers();
 
@@ -396,7 +410,7 @@ static void refusedHandoffBody(void *argument)
     packetgenerator_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    g_timer_fails = true;
+    g_timer_add_fails = true;
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
 }
 
@@ -429,7 +443,8 @@ int main(void)
     }
     casePauseAndResume(false);
     casePauseAndResume(true);
-    caseDeadlineTimerFailure();
+    caseDeadlineTimerFailure(false);
+    caseDeadlineTimerFailure(true);
     caseDueDeadlineTimerRearmAfterStopRequest();
     caseRefusedHandoffAborts();
 
