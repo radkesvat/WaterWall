@@ -18,6 +18,7 @@
 #include "devices/device_flow_affinity.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
+#include "fixtures/worker_shutdown.h"
 #include "tricks/portghost/trick.h"
 #include "tricks/protoswap/trick.h"
 #include "tricks/smugglefin/trick.h"
@@ -126,7 +127,8 @@ bool ipmanipulatorSmuggleFinTestScheduleTimed(wid_t wid, WorkerMessageCallback c
 {
     if (g_schedule_should_fail)
     {
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
+        // A refused owner timer reports admission closed. Zero delay uses the FIFO.
+        cleanup(arg1, arg2, arg3, delay_ms ? kWorkerMessageCancelAdmissionClosed : kWorkerMessageCancelEnqueueFailure);
         return false;
     }
 
@@ -1130,6 +1132,31 @@ static void testDroppedScheduleReleasesPause(void)
     destroyTestTunnel(t);
 }
 
+static void testQuiesceCancelsPauseWithoutReplay(void)
+{
+    tunnel_t  normal_upstream   = {0};
+    tunnel_t  normal_downstream = {0};
+    tunnel_t  fin_branch        = {0};
+    tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    worker_t *owner             = getWorker(0);
+
+    resetCounters();
+    testWorkerBindWID(0);
+    startPausedFlow(t, line);
+    sbuf_t *reverse = makeTcpPacket(0, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
+    require(smugglefintrickDownstreamPayload(t, line, reverse), "reverse packet was not held during the pause");
+
+    twfBeginWorkerQuiesce(owner);
+    cleanupTimedMessages();
+    twfDrainWorkerDispatch(owner);
+    require(replay_count == 0, "canceling the pause during quiescence replayed packets");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "pause cancellation retained its timer reference");
+    const ipmanipulator_smuggle_fin_flow_t *flow = findPausedFixtureFlow(tunnelGetState(t));
+    require(flow && flow->queued_packets_count == 2, "cancellation lost the flow's queued packets before teardown");
+    destroyTestTunnel(t);
+}
+
 int main(void)
 {
     testCaseSet("ipmanipulator_smugglefin_pause_test");
@@ -1151,6 +1178,7 @@ int main(void)
     testPauseGenerationSurvivesSlotReuse();
     testReverseOrientationReuseCancelsPausedFlow();
     testDroppedScheduleReleasesPause();
+    testQuiesceCancelsPauseWithoutReplay();
     envTeardown(&env);
     return 0;
 }

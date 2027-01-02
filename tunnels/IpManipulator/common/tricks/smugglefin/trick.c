@@ -509,12 +509,15 @@ static void smugglefintrickRunDelayedRelease(void *worker, void *arg1, void *arg
 static void smugglefintrickCleanupDelayedRelease(void *arg1, void *arg2, void *arg3,
                                                  worker_message_cancel_reason_e reason)
 {
-    discard                            reason;
     tunnel_t                          *t       = arg1;
     line_t                            *l       = arg2;
     smugglefintrick_release_context_t *context = arg3;
 
-    if (lineIsOnCurrentWorker(l) && lineIsAlive(l))
+    // A live owner can recover a refused timer. During shutdown the flow table
+    // retains the queued packets for destruction without replay.
+    const bool refused = reason == kWorkerMessageCancelEnqueueFailure || reason == kWorkerMessageCancelAdmissionClosed;
+    const worker_t *worker = tryGetCurrentWorker();
+    if (refused && worker && worker->wid == lineGetWID(l) && worker->loop && ! wloopIsQuiescing(worker->loop))
     {
         context->force = true;
         smugglefintrickReleaseQueuedPacketsNow(t, l, context);
