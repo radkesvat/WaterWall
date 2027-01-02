@@ -4,7 +4,7 @@ input_result_t kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t 
 {
     sbuf_t             *buf = inputTake(incoming);
     kcpserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind == kKcpServerService && ls->session != NULL);
+    assert(ls->session && ! ls->carrier);
     if (ls->session->service != l)
     {
         lineReuseBuffer(l, buf);

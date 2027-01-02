@@ -2686,6 +2686,21 @@ static void caseClientTransportFinish(void)
     teardown();
 }
 
+static void caseRefusedCarrierInit(void)
+{
+    testCaseSet("server timer refusal retires a carrier before publication");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    fixture.carrier = twfObservedLine(fixture.wire);
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(fixture.carrier), IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.carrier), IP_PROTO_UDP);
+    fail_timer = 1;
+    tunnelNextUpstreamInit(fixture.wire, fixture.carrier);
+    require(! fail_timer && ! lineIsAlive(fixture.carrier) && fixture.carrier_finishes == 1 && ! fixture.service_inits,
+            "refused carrier failed to settle only its borrowed line");
+    teardown();
+}
+
 static void caseServerCarrierFinish(void)
 {
     testCaseSet("borrowed carrier loss detaches both services before the first Finish");
@@ -3373,6 +3388,7 @@ int kcpSessionCases(const char *selection)
         bool server = ! strcmp(selection, "server");
         if (server)
         {
+            caseRefusedCarrierInit();
             caseServerCarrierFinish();
             caseCarrierInputLimits();
         }

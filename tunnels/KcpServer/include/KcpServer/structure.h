@@ -16,17 +16,11 @@ typedef struct kcpserver_tstate_s
     kcpserver_carrier_t **carriers; // Per-worker lists include detached service drains.
 } kcpserver_tstate_t;
 
-typedef enum kcpserver_line_kind_e
-{
-    kKcpServerCarrier = 1,     // Borrowed normal UDP-facing line.
-    kKcpServerService = 2,     // Owned normal application-facing line.
-} kcpserver_line_kind_t;
-
 typedef struct kcpserver_lstate_s
 {
-    kcpserver_line_kind_t kind;
-    kcpserver_carrier_t  *carrier;
-    kcpserver_session_t  *session;
+    // Exactly one link after publication. Refused carrier Init leaves both null.
+    kcpserver_carrier_t *carrier; // Borrowed UDP line.
+    kcpserver_session_t *session; // Owned service line. The session retains its carrier.
 } kcpserver_lstate_t;
 
 struct kcpserver_session_s

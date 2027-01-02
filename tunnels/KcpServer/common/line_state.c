@@ -3,8 +3,9 @@
 void kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     kcpserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->kind == kKcpServerService)
+    if (ls->session)
     {
+        assert(! ls->carrier);
         kcpserver_session_t *session = ls->session;
         if (reason == kLineCleanupAbort && session->service == line)
         {
@@ -15,7 +16,7 @@ void kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
         lineZeroState(ls, sizeof(*ls));
         kcpSessionRelease(session->engine);
     }
-    else if (ls->kind == kKcpServerCarrier)
+    else if (ls->carrier)
     {
         kcpserver_carrier_t *carrier = ls->carrier;
         if (carrier->active)
@@ -24,7 +25,6 @@ void kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
         lineZeroState(ls, sizeof(*ls));
         kcpserverCarrierRelease(carrier);
     }
-    // A refused carrier can retire before publication.
 }
 
 void kcpserverCarrierRetain(kcpserver_carrier_t *carrier)
@@ -114,7 +114,7 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
         carrier->next->prev = carrier;
     }
     ts->carriers[carrier->wid] = carrier;
-    *ls              = (kcpserver_lstate_t) {.kind = kKcpServerCarrier, .carrier = carrier};
+    *ls                        = (kcpserver_lstate_t) {.carrier = carrier};
     return true;
 }
 

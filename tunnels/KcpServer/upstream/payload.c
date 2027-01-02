@@ -4,7 +4,7 @@ input_result_t kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *i
 {
     sbuf_t             *buf = inputTake(input);
     kcpserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind == kKcpServerCarrier && ls->carrier != NULL);
+    assert(ls->carrier && ! ls->session);
     kcpserverCarrierInput(ls->carrier, buf);
     return kInputReady;
 }

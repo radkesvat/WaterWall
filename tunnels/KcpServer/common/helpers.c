@@ -10,7 +10,7 @@ static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 void kcpserverFinishService(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind == kKcpServerService && ls->session != NULL);
+    assert(ls->session && ! ls->carrier);
     kcpserver_session_t *session = ls->session;
     if (session->service == NULL)
     {
@@ -189,7 +189,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     /* A queued close can outlive map membership. The service slot holds
      * the engine until cleanup, including when a received Finish wins. */
     kcpSessionRetain(session->engine);
-    *service_ls   = (kcpserver_lstate_t) {.kind = kKcpServerService, .carrier = carrier, .session = session};
+    *service_ls   = (kcpserver_lstate_t) {.session = session};
     session->next = carrier->sessions;
     if (session->next != NULL)
     {

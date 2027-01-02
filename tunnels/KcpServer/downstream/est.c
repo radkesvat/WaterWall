@@ -2,14 +2,13 @@
 
 void kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
-    kcpserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind == kKcpServerService && ls->session != NULL);
-    if (ls->session->service != l)
+    kcpserver_lstate_t  *ls      = lineGetState(l, t);
+    kcpserver_session_t *session = ls->session;
+    assert(session && ! ls->carrier);
+    if (session->service != l || session->service_est_delivered)
         return;
-    if (! ls->session->service_est_delivered)
-    {
-        ls->session->service_est_delivered = true;
-        if (ls->carrier->active)
-            tunnelPrevDownstreamEst(t, ls->carrier->line);
-    }
+    session->service_est_delivered = true;
+    kcpserver_carrier_t *carrier   = session->carrier;
+    if (carrier->active)
+        tunnelPrevDownstreamEst(t, carrier->line);
 }

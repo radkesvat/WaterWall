@@ -22,7 +22,8 @@ static void sessionProgress(tunnel_t *t, line_t *line, kcpserver_session_t *sess
 void kcpserverProtocolProgress(tunnel_t *t, line_t *line)
 {
     kcpserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->kind == kKcpServerService)
+    assert((ls->session != NULL) != (ls->carrier != NULL));
+    if (ls->session)
     {
         sessionProgress(t, line, ls->session);
         return;
