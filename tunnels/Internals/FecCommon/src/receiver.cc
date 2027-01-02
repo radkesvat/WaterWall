@@ -54,12 +54,22 @@ struct fec_decoder_s
     Block   &open(uint32_t number, uint64_t now);
 };
 
-extern "C" bool fecDecoderSelectSender(fec_decoder_t *decoder, const fec_header_t *header)
+extern "C" uint64_t fecDecoderSender(const fec_decoder_t *decoder)
 {
+    return decoder ? decoder->sender : 0;
+}
+
+extern "C" fec_sender_result_t fecDecoderSelectSender(fec_decoder_t *decoder, const fec_header_t *header)
+{
+    if (header->sender == decoder->sender)
+        return kFecSenderCurrent;
+
     auto &retired = decoder->retired;
     if (std::find(retired.begin(), retired.end(), header->sender) != retired.end())
-        return false;
-    if (decoder->sender != 0)
+        return kFecSenderRetired;
+
+    const bool first = decoder->sender == 0;
+    if (! first)
     {
         retired[decoder->nextRetired] = decoder->sender;
         decoder->nextRetired          = (decoder->nextRetired + 1) % retired.size();
@@ -69,7 +79,7 @@ extern "C" bool fecDecoderSelectSender(fec_decoder_t *decoder, const fec_header_
     }
     decoder->sender = header->sender;
     decoder->newest = header->block;
-    return true;
+    return first ? kFecSenderFirst : kFecSenderChanged;
 }
 
 /* An unsigned distance below half the sequence space advances the window.

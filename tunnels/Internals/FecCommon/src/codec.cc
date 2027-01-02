@@ -53,6 +53,11 @@ extern "C" void fecEncoderDestroy(fec_encoder_t *encoder)
     fecDestroy(encoder);
 }
 
+extern "C" uint64_t fecEncoderSender(const fec_encoder_t *encoder)
+{
+    return encoder ? encoder->sender : 0;
+}
+
 extern "C" uint64_t fecEncoderDeadline(const fec_encoder_t *encoder)
 {
     return encoder ? encoder->deadline : 0;
@@ -109,7 +114,7 @@ extern "C" void fecEncoderFlush(fec_encoder_t *encoder, fec_stage_fn stage, void
     }
     catch (const std::exception &)
     {
-        /* Data already went out. Never combine a failed block with the next one. */
+        /* Originals were already staged. Never mix a failed block with the next one. */
     }
     fecEncoderDiscardPending(encoder);
 }

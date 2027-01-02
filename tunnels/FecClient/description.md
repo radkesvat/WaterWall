@@ -2,10 +2,10 @@
 
 ## Overview
 
-`FecClient` adds forward error correction (FEC) to a UDP path. It sends each
-application datagram immediately and sends extra Reed–Solomon repair packets
+`FecClient` adds forward error correction (FEC) to a UDP path. It groups
+requests into blocks and sends the originals plus Reed–Solomon repair packets
 to [FecServer](../FecServer/description.md). On the return path it removes the FEC framing
-and recovers missing replies when enough packets arrive.
+and recovers missing replies when enough packets arrive in time.
 
 Use this pair when an application can use a late datagram but cannot wait for
 a retransmission. Both neighbors must preserve datagram boundaries.
@@ -77,42 +77,56 @@ own `127.0.0.1:20000`.
 ## Configuration
 
 Set `type` to `"FecClient"`, give the node a unique `name` and set `next` to a
-datagram-capable neighbor. Omit `settings` to use the defaults, or supply a
-JSON object with any of the following fields. Use plain JSON integers.
+datagram-capable neighbor. **Both FEC nodes accept these settings.** Omit
+`settings` to use the defaults, or supply a JSON object with plain integers.
 Values such as `10.0`, `1e1` and `"10"` fail integer validation.
 
 | Setting | Default | Valid values | Purpose |
 | --- | --- | --- | --- |
 | `data-shards` | `10` | `1..254` | Maximum original datagrams in one block. |
 | `parity-shards` | `2` | `1..254` | Repair datagrams for a full block. The two shard counts must add up to at most `255`. |
-| `flush-interval-ms` | `20` | `1..2147483647` | Time in milliseconds from the first datagram until the sender generates parity for a partial block of requests. |
-| `receive-timeout-ms` | `1000` | `1..2147483647` | Time available to recover an incomplete block of incoming replies, in milliseconds. |
+| `flush-interval-ms` | `20` | `1..2147483647` | Deadline in milliseconds from the first outgoing datagram to generate repairs for a partial block. |
+| `receive-timeout-ms` | `1000` | `1..2147483647` | Time in milliseconds from the first received shard to recover that block. Later arrivals do not extend it. |
 | `send-mtu` | Core `misc.mtu` (normally `1500`) | `60..65535` | Outgoing IPv4 packet budget in bytes, including UDP and FEC framing. |
 
 **Match both shard counts on the two peers.** A receiver drops packets with
-different counts. Each peer chooses its own timers and outgoing MTU. Keep
-the receive timeout longer than the other peer's flush interval, allowing
-extra time for network jitter and reordering.
+different counts. Each peer chooses its own timers and outgoing MTU.
+
+| Traffic | Sender controls `flush-interval-ms` and `send-mtu` | Receiver controls `receive-timeout-ms` |
+| --- | --- | --- |
+| Requests | FecClient | FecServer |
+| Replies | FecServer | FecClient |
+
+Keep the receive timeout longer than the other peer's flush interval.
+Allow extra time for network jitter and reordering. The receiver can also
+[run out of space](#line-state-and-limits) before the timeout.
 
 ## How recovery works
 
-A shard is one data or repair packet. For example, with `data-shards` set
-to `4` and `parity-shards` set to `2`, a full block contains six packets.
+A shard is one original or repair packet. The sender queues each original
+as it arrives without waiting for a full block. When an original fills a
+block, the sender also computes the repairs before it starts handing off
+that batch. A busy neighbor can delay transmission.
 
-1. The sender forwards A, B, C and D as they arrive, then emits two repair packets.
-2. If B and D go missing, the receiver delivers A and C immediately.
-3. With A, C and both repair packets, it reconstructs B and D. If the original
-   B arrives later, the receiver suppresses the duplicate.
+For example, with `data-shards` set to `4` and `parity-shards` set to `2`,
+a full block contains six packets.
 
-Delivery can be out of order. When too few shards arrive, the pair has no
-retransmission mechanism. It still delivers the originals it receives.
+1. The client sends A, B, C and D followed by two repair packets.
+2. B and D go missing. The server forwards A and C without waiting for B.
+3. Both repair packets arrive in time. The server reconstructs B and D.
+   The service can see A, C, B, D in that order.
+
+There are no retransmissions. The receiver marks each original as seen
+when it receives or reconstructs it, **before** trying to queue it for
+the application. If that queue is full, the receiver drops the datagram.
+It still suppresses a late copy of the same original.
 
 ### Short bursts and bandwidth
 
-The first datagram starts a timer. Later datagrams do not extend the
-deadline. If the block fills first, parity goes out immediately. Otherwise
-the sender rounds `actual data count × parity-shards / data-shards` up to
-the next whole packet.
+The first datagram starts the flush timer. Later datagrams do not extend
+the deadline. The sender generates repairs when the block fills or the
+deadline arrives, whichever happens first. For a partial block, round
+`actual data count × parity-shards / data-shards` up to the next whole packet.
 
 | Datagrams in a block with the default 10+2 settings | Repair packets |
 | ---: | ---: |
@@ -125,17 +139,21 @@ A full block of equal-sized packets adds about 20% in parity plus framing.
 An isolated packet costs a second packet when the timer fires. Repair packets
 are sized for the largest datagram in the block, so mixed sizes can cost more.
 
-If replies work but requests often arrive too late, shorten the client's
-`flush-interval-ms` or reduce `data-shards` on **both** peers. Change the
-server's flush interval to tune recovery of lost replies.
+If recovered requests arrive too late, shorten the client's
+`flush-interval-ms`. This helps short bursts but can cost more bandwidth.
+For sustained traffic, smaller blocks can generate repairs sooner.
+Reduce `data-shards` on **both** peers and check the new parity overhead.
 
 ### Packet size and KCP
 
-Allow 20 bytes for IPv4, 8 for UDP and 32 for standalone FEC. With
-`send-mtu` set to `1500`, the maximum original datagram is **1440 bytes**.
-Empty datagrams are supported. Oversized datagrams are dropped without
-splitting. For a 1500-byte IPv6 path, set `send-mtu` to `1480` to leave space
-for the larger IP header. Account for other encapsulation separately.
+The maximum original datagram is **`send-mtu` minus 60 bytes**. Allow 20
+bytes for IPv4, 8 for UDP and 32 for standalone FEC. A budget of `1500`
+leaves **1440 bytes**. A budget of `60` allows only empty datagrams.
+The sender drops larger datagrams whole. A peer's own `send-mtu` limits
+only what it sends.
+
+For a 1500-byte IPv6 path, set `send-mtu` to `1480` to leave space for
+the larger IP header. Account for other encapsulation separately.
 
 To protect KCP externally, place FEC on its datagram side.
 
@@ -161,47 +179,55 @@ requires its standalone peer.
 
 ## Line state and limits
 
-The node borrows each UDP line and keeps separate send and receive state.
-Use **one peer per line**. A new sender ID clears unfinished blocks from the
-previous sender. The receiver ignores packets from the last eight retired IDs.
+Each FEC node borrows its UDP line and keeps separate send and receive
+state. Use **one peer per line**. When the peer's sender ID changes, the
+receiver clears the previous sender's block history and ignores packets
+from the last eight retired IDs. See [replies across a client restart](../FecServer/description.md#line-state-and-limits).
 
-After receiving a request, `FecServer` includes the client ID in its replies.
-If the client restarts, it discards late packets addressed to its old ID.
-When the server accepts the new client ID, it discards queued output and
-pending repair data from the previous client. If a service sends first, the
-server has no client ID yet. Those early packets have ordinary best-effort
-UDP delivery without this restart protection.
-
-If the UDP line survives a client restart, a delayed service reply to an
-old request can reach `FecServer` after it has accepted the new client ID.
-The server then sends that reply with the **new** ID. If this matters to
-your application, match replies to requests using IDs unique across restarts.
-
-The receiver tracks duplicates across 64 recent blocks. It retains the
-actual data for fewer blocks, depending on `misc.ram-profile` in `core.json`.
-The limits below apply per line.
+The receiver tracks duplicates across 64 recent blocks. It keeps data for
+fewer blocks. The limits below apply **per line on each peer** and depend
+on `misc.ram-profile` in `core.json`.
 
 | RAM profile | Incomplete receive blocks | Retained shard data | Queued output bytes | Output buffer allocation charge |
 | --- | ---: | ---: | ---: | ---: |
 | `minimal`, `ultralow` or `0..2` | 4 | 2 MiB | 2 MiB | 8 MiB |
 | `client`, `client-larger`, `server` or `3..6` | 8 | 8 MiB | 8 MiB | 32 MiB |
 
-The sender keeps up to one partial block per line in addition to these
-limits. Temporary memory for encoding and recovery grows with the shard
-count and the largest datagram in the block.
+The two output queues share the output limits. Each queued datagram
+counts toward both the packet bytes and the memory allocated for its
+buffer. The sender also keeps up to one partial block. Temporary memory
+for coding grows with the number of shards and the largest datagram.
 
-A block can expire or be evicted under memory pressure. Repair stops for
-that block. Within the 64-block window, a late original can still be
-delivered once if its data was never delivered or reconstructed. The output
-queue accounts for packet bytes and backing storage. Originals and
-repairs belong to the same flow. Keep one peer per line. Recovery is best effort
-when resources run short.
+When the receiver runs out of block slots, it evicts the oldest incomplete
+block. If the next shard would exceed the retained byte limit, the receiver
+stops repairing that shard's block. In either case, just as on timeout,
+an unseen original in the 64-block window can still pass through.
 
-Finishing the line discards pending partial blocks and cancels outstanding
-timers. The node disables splice for the chain because it needs the datagram
-bytes to compute and apply parity.
+### Sizing a receive block
+
+For a full block of two or more equal-sized originals, recovering one
+loss requires `data-shards × (payload bytes + 2)` bytes of retained
+shard data. Each shard includes two bytes for the coded length. Other
+incomplete blocks share the same capacity.
+
+For example, consider 64 data shards and 2 repairs with 32,768-byte
+originals. The sender can accept them with `send-mtu` set to `32828`.
+If one goes missing, the receiver needs 63 originals and one repair.
+Those 64 shards take `64 × 32,770 = 2,097,280` bytes. That exceeds the
+`minimal` profile's 2 MiB limit by **128 bytes**. Even with both repairs
+available, this block cannot be recovered. Reduce the block size on both
+peers or choose a larger profile on the receiver.
+
+### Closing a line
+
+At Finish the node forwards queued datagrams while the remaining side
+can accept them. It drops the rest, cancels the timer and discards any
+partial block without generating more repairs.
 
 ## Node metadata
+
+Both nodes disable splice for the chain because coding needs access to
+the datagram bytes.
 
 | Property | Value |
 | --- | --- |

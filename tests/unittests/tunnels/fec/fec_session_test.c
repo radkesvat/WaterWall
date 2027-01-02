@@ -35,10 +35,10 @@ static struct
     tunnel_t       *tunnels[kNodes];
     tunnel_chain_t *chain;
     line_t         *line;
-    bool            reply, finish_on_wire, finish_on_plain, reject_server, tcp_carrier;
+    bool            reply, finish_on_wire, finish_on_plain, reject_server, tcp_carrier, expire_on_retry;
     sbuf_t         *wire[65];
     buffer_queue_t *staged;
-    unsigned        emitted, delivered, received[256], inits, owner_finishes, service_finishes;
+    unsigned        emitted, delivered, received[256], inits, owner_finishes, service_finishes, owner_aborts;
     size_t          lengths[256];
     unsigned        timers, reactions, feedback;
 } fixture;
@@ -58,6 +58,13 @@ static uint64_t clock_us = 100000000;
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
 {
+    // WW clears the retry just before invoking its owner. Let the turn
+    // enter on time, then expire the line at the writer's first check.
+    if (fixture.expire_on_retry && ! tunnelRetryPending(fixture.tunnels[kClient], fixture.line, true))
+    {
+        fixture.expire_on_retry = false;
+        clock_us                = twfCloseDeadlineMS(fixture.line) * 1000U;
+    }
     return clock_us;
 }
 
@@ -98,6 +105,14 @@ static void ownerFinish(tunnel_t *t, line_t *line)
 {
     require(t == fixture.tunnels[kSource] && lineIsAlive(line), "wrong owner Finish");
     ++fixture.owner_finishes;
+}
+
+static void ownerCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    discard t;
+    discard line;
+    if (reason == kLineCleanupAbort)
+        ++fixture.owner_aborts;
 }
 
 static input_result_t serviceClose(tunnel_t *self, line_t *line, input_t *input)
@@ -210,6 +225,7 @@ static void setupRoute(bool reply, const char *client, const char *server, bool 
     fixture.tunnels[kWire]->fnInitU      = wireInit;
     fixture.tunnels[kSource]->fnPayloadD = plain;
     fixture.tunnels[kSource]->fnFinishD  = ownerFinish;
+    fixture.tunnels[kSource]->onLineCleanup = ownerCleanup;
     fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = capture;
     fixture.tunnels[kService]->fnInitU                                      = serviceInit;
     fixture.tunnels[kService]->fnFinishU                                    = serviceFinish;
@@ -470,6 +486,35 @@ static void caseBusyTurn(void)
     require(fixture.delivered == 1, "parity at the receive deadline repaired an expired block");
     replay(1);
     require(fixture.delivered == 2 && fixture.received[2] == 1, "expiry suppressed a late original");
+    teardown();
+}
+
+static void caseFirstPeer(void)
+{
+    testCaseSet("first request retires unaddressed replies while first reply preserves pending requests");
+    setup(true, two_one, two_one);
+    line_t *line = fixture.line;
+    sendDatagram(line, 1, 5); // The service speaks before the client.
+    fixture.reply = false;
+    sendDatagram(line, 2, 6);
+    replay(1);
+
+    fixture.reply = true;
+    sendDatagram(line, 3, 7);
+    require(fixture.emitted == 3 && sbufGetRawPtr(fixture.wire[2])[19] == 0 &&
+                memcmp(sbufGetRawPtr(fixture.wire[0]) + 12, sbufGetRawPtr(fixture.wire[2]) + 12, 4) &&
+                ! memcmp(sbufGetRawPtr(fixture.wire[1]) + 4, sbufGetRawPtr(fixture.wire[2]) + 22, 8),
+            "first addressed reply continued the unaddressed block or used the wrong client ID");
+    replay(0);
+    replay(2);
+    require(! fixture.received[1] && fixture.received[3] == 1,
+            "client accepted a late unaddressed reply or lost its first reply");
+
+    fixture.reply = false;
+    sendDatagram(line, 4, 8);
+    require(fixture.emitted == 5, "first reply discarded the partial request block");
+    replay(4);
+    require(fixture.received[2] == 1 && fixture.received[4] == 1, "request repair failed after the first reply");
     teardown();
 }
 
@@ -766,6 +811,29 @@ static void caseOutputBudget(bool reply, bool overflow)
     teardown();
 }
 
+static void caseDecodedRefusal(void)
+{
+    testCaseSet("a local output refusal keeps the decoder's duplicate record");
+    setup(false, two_one, two_one);
+    sendDatagram(fixture.line, 1, 5);
+    sendDatagram(fixture.line, 2, 6);
+    replay(0);
+    require(fixture.staged && fixture.received[1] == 1, "first original did not reach the service");
+
+    // Refuse the recovered row, then restore capacity before its original arrives.
+    buffer_queue_t  *output  = fixture.staged;
+    buffer_budget_t *initial = output->budget;
+    buffer_budget_t  full;
+    bufferbudgetInit(&full, (buffer_budget_cost_t) {0});
+    require(bufferqueueTryRebindBudget(output, &full), "decoded queue was not empty after handoff");
+    replay(2);
+    require(fixture.delivered == 1 && bufferqueueTryRebindBudget(output, initial), "decoded output crossed its budget");
+    replay(1);
+    replay(2);
+    require(fixture.delivered == 1 && fixture.received[1] == 1, "late input repeated a refused delivery");
+    teardown();
+}
+
 static void casePausedParity(bool reply)
 {
     testCaseSet("FEC expires a repair block during Pause and waits for permission to hand it off");
@@ -869,9 +937,18 @@ static void firstRequestDuringWireTurn(void *userdata)
             "an active wire did not queue the first datagram");
 }
 
-static void caseSealedWriter(bool withdraw)
+typedef enum
 {
-    testCaseSet("a sealed wire releases obsolete FEC output before parked Finish");
+    kSealBlockedWire,
+    kSealReleasedWire,
+    kExpireSealedWriter,
+} sealed_writer_case_t;
+
+static void caseSealedWriter(sealed_writer_case_t scenario)
+{
+    testCaseSet(scenario == kExpireSealedWriter
+                    ? "a held FEC writer reaches the closing deadline during its final retry"
+                    : "a sealed wire releases obsolete FEC output before parked Finish");
     setup(true, four_two, four_two);
     line_t   *line    = fixture.line;
     tunnel_t *encoder = fixture.tunnels[kClient];
@@ -904,10 +981,32 @@ static void caseSealedWriter(bool withdraw)
                 twfComponentTimers(getWorkerLoop(0)) == fixture.timers + 1,
             "expected output, replay, a repair timer and reverse input before wire loss");
     wloopEnterOperation();
-    if (withdraw)
+    if (scenario == kSealReleasedWire)
         twfReleasePayload(&gate);
     tunnelCloseFrom(wire, line);
+    if (scenario == kExpireSealedWriter)
+    {
+        require(tunnelOutputSealed(encoder, line, true) && tunnelInputHeld(encoder, line, true) &&
+                    tunnelRetryPending(encoder, line, true) && twfCloseDeadlineMS(line) > clock_us / 1000U,
+                "expected a held writer awaiting its final retry before the deadline");
+        fixture.expire_on_retry = true;
+    }
     wloopLeaveOperation(getWorkerLoop(0));
+    if (scenario == kExpireSealedWriter)
+    {
+        require(! fixture.expire_on_retry && ! lineIsAlive(line) && line->aborting &&
+                    line->failure.abort_cause == kLineFailureCloseDeadline && fixture.owner_aborts == 1 &&
+                    ! fixture.owner_finishes && ! fixture.delivered && fixture.emitted == 2 &&
+                    twfComponentTimers(getWorkerLoop(0)) == fixture.timers,
+                "expired writer kept the line alive or sent stale output");
+        twfReleaseObservedLine(line);
+        fixture.line = openLine();
+        sendDatagram(fixture.line, 5, 5);
+        replay(2);
+        require(fixture.received[5] == 1, "worker failed to deliver a fresh datagram after writer expiry");
+        teardown();
+        return;
+    }
     require(lineCanStartWork(line, encoder) && ! tunnelRetryPending(encoder, line, true) &&
                 ! tunnelInputHeld(encoder, line, true) && ! tunnelReceiverPayloadPending(encoder, line, true) &&
                 tunnelRetryPending(encoder, line, false) && tunnelReceiverPayloadPending(encoder, line, false) &&
@@ -1206,6 +1305,7 @@ int main(void)
     casePartialBlock(true);
     caseExpiry();
     caseBusyTurn();
+    caseFirstPeer();
     caseRestart();
     caseRestartReplies();
     caseBlockWindow();
@@ -1226,6 +1326,7 @@ int main(void)
         caseReadyFinish(reply, false);
         caseReadyFinish(reply, true);
     }
+    caseDecodedRefusal();
     casePausedParity(false);
     casePausedParity(true);
     caseWriterYield(false);
@@ -1233,8 +1334,9 @@ int main(void)
     caseWriterHolds(false);
     caseWriterHolds(true);
     caseRestartBlockedWriter();
-    caseSealedWriter(false);
-    caseSealedWriter(true);
+    caseSealedWriter(kSealBlockedWire);
+    caseSealedWriter(kSealReleasedWire);
+    caseSealedWriter(kExpireSealedWriter);
     casePausedTimerAtClose();
     caseBlockedParity(false, false);
     caseBlockedParity(true, false);

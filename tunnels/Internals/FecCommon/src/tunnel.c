@@ -26,8 +26,6 @@ typedef struct fec_line_s
     fec_encoder_t  *encoder;
     fec_decoder_t  *decoder;
     tunnel_wake_t   timer;
-    uint64_t        sender;
-    uint64_t        peer;
     uint64_t        deadline;
     buffer_budget_t budget;
     buffer_queue_t  wire;
@@ -88,8 +86,8 @@ static void discardQueue(fec_line_t *ls, buffer_queue_t *output)
         lineReuseBuffer(ls->line, buf);
 }
 
-/* The codec owns its rows until it returns. Stage complete datagrams before
- * any callback that could synchronously close the line or generate a reply. */
+/* Copy complete datagrams while the codec's rows are valid. Hand them
+ * to the next receiver only after the codec returns. */
 static void stageDatagram(void *user, const fec_header_t *header, const uint8_t *data, size_t length)
 {
     fec_line_t         *ls   = user;
@@ -104,7 +102,7 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
     if (header)
     {
         fec_header_t wire = *header;
-        wire.reply_to     = ts->upstream == kSessionApplication ? ls->peer : 0;
+        wire.reply_to     = ts->upstream == kSessionApplication ? fecDecoderSender(ls->decoder) : 0;
         fecWriteHeader(dest, &ts->options, &wire, (uint16_t) length);
         dest += kFecHeaderSize;
     }
@@ -117,27 +115,8 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
         bufferpoolReuseBuffer(pool, buf);
 }
 
-static void deliverDatagrams(fec_line_t *ls, bool from_timer);
-
-static void deliverWritable(tunnel_t *t, line_t *line)
+static void discardSealedOutput(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
-    deliverDatagrams(lineGetState(line, t), false);
-}
-
-static bool hasOutput(fec_line_t *ls, const buffer_queue_t *output, bool upstream)
-{
-    return (bufferqueueGetEntryCount(output) || tunnelInputHeld(ls->tunnel, ls->line, upstream)) &&
-           ! tunnelRetryPending(ls->tunnel, ls->line, upstream);
-}
-
-static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
-{
-    // Expiry, quiescence and retirement leave cleanup with the owner.
-    // A sealed UDP output can discard obsolete whole datagrams while
-    // the opposite writer still needs its input and deadline.
-    if (! tunnelOutputSealed(ls->tunnel, ls->line, upstream))
-        return false;
-    tunnelCancelRetry(ls->tunnel, ls->line, upstream);
     discardQueue(ls, output);
     if (output == &ls->wire && fecEncoderDeadline(ls->encoder))
     {
@@ -145,7 +124,6 @@ static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
         armTimer(ls); // Preserve only the reverse decoder's expiry.
     }
     tunnelReleaseInput(ls->tunnel, ls->line, upstream);
-    return true;
 }
 
 static void handoff(fec_line_t *ls, buffer_queue_t *output, bool upstream)
@@ -155,53 +133,64 @@ static void handoff(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 
 static void deliverDatagrams(fec_line_t *ls, bool from_timer)
 {
-    tunnel_t           *t    = ls->tunnel;
-    line_t             *line = ls->line;
-    const fec_tunnel_t *ts   = tunnelGetState(t);
-    unsigned packets         = 0;
-    size_t   bytes           = 0;
-    while (! atomicLoadRelaxed(&ts->stopping))
+    tunnel_t           *t       = ls->tunnel;
+    line_t             *line    = ls->line;
+    const fec_tunnel_t *ts      = tunnelGetState(t);
+    unsigned            packets = 0;
+    size_t              bytes   = 0;
+
+    /* Visit each direction once. They share the handoff allowance, but a
+     * blocked wire writer must still let decoded traffic through. */
+    const session_side_t destinations[] = {kSessionCarrier, kSessionApplication};
+    for (size_t i = 0; i < ARRAY_SIZE(destinations); ++i)
     {
-        buffer_queue_t *output   = &ls->wire;
-        bool            upstream = ts->upstream == kSessionCarrier;
-        if (! hasOutput(ls, output, upstream))
+        const bool upstream = ts->upstream == destinations[i];
+        if (tunnelRetryPending(t, line, upstream))
+            continue;
+
+        buffer_queue_t *output = destinations[i] == kSessionCarrier ? &ls->wire : &ls->plain;
+        /* A held input needs one last permission check after the final
+         * handoff. Only a successful handoff can repeat this loop. */
+        while (bufferqueueGetEntryCount(output) || tunnelInputHeld(t, line, upstream))
         {
-            output   = &ls->plain;
-            upstream = ts->upstream == kSessionApplication;
-            if (! hasOutput(ls, output, upstream))
+            if (atomicLoadRelaxed(&ts->stopping))
+                return;
+            // Let a queued peer change or Finish run before another timer handoff.
+            const bool defer = (from_timer && tunnelDispatchHasRunnableEntries(line)) || packets == 64 ||
+                               bytes >= kTunnelPayloadHandoffBytes;
+            const tunnel_progress_t progress =
+                defer ? tunnelYieldWriter(t, line, upstream) : tunnelWrite(t, line, upstream);
+            if (progress == kTunnelFlowStopped)
+            {
+                // A sealed edge can coincide with expiry. Abort owns both
+                // queues and cannot settle until this callback returns.
+                if (! lineCanStartWork(line, t) || ! tunnelOutputSealed(t, line, upstream))
+                    return;
+                discardSealedOutput(ls, output, upstream);
                 break;
-        }
-        /* A parity or recovery burst can exceed the normal-line limit.
-         * Keep each unsent datagram charged in the output queue. A
-         * suspended wire must still allow decoded traffic to progress. */
-        // Give a queued peer change or Finish one turn before another
-        // timer handoff. The writer then waits only on its output path.
-        // Each submitted repair already carries the original peer ID.
-        const bool defer = (from_timer && tunnelDispatchHasRunnableEntries(line)) || packets == 64 ||
-                           bytes >= kTunnelPayloadHandoffBytes;
-        const tunnel_progress_t progress =
-            defer ? tunnelYieldWriter(t, line, upstream) : tunnelWrite(t, line, upstream);
-        if (progress == kTunnelFlowStopped)
-        {
-            if (! stopWriter(ls, output, upstream))
+            }
+            if (progress == kTunnelFlowWaiting)
+            {
+                // A voluntary yield alone does not stop the producer.
+                if (tunnelConsumerPaused(t, line, upstream) || tunnelNeighborPayloadBlocked(t, line, upstream))
+                    tunnelHoldInput(t, line, upstream);
                 break;
-        }
-        else if (progress == kTunnelFlowWaiting)
-        {
-            // A voluntary yield alone does not stop the producer. Keep
-            // queued input behind a writer blocked by pressure or a gate.
-            if (tunnelConsumerPaused(t, line, upstream) || tunnelNeighborPayloadBlocked(t, line, upstream))
-                tunnelHoldInput(t, line, upstream);
-        }
-        else if (bufferqueueGetEntryCount(output))
-        {
+            }
+            if (! bufferqueueGetEntryCount(output))
+            {
+                tunnelReleaseInput(t, line, upstream);
+                break;
+            }
             bytes += sbufGetLength(bufferqueueFront(output));
             ++packets;
             handoff(ls, output, upstream);
         }
-        else
-            tunnelReleaseInput(t, line, upstream);
     }
+}
+
+static void deliverWritable(tunnel_t *t, line_t *line)
+{
+    deliverDatagrams(lineGetState(line, t), false);
 }
 
 static void processDeadlines(fec_line_t *ls, uint64_t now)
@@ -233,11 +222,12 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
         return;
     if (! ls->encoder)
     {
+        uint64_t sender;
         do
         {
-            ls->sender = fastRand64();
-        } while (ls->sender == 0);
-        ls->encoder = fecEncoderCreate(ls->worker->codec, ls->sender);
+            sender = fastRand64();
+        } while (sender == 0);
+        ls->encoder = fecEncoderCreate(ls->worker->codec, sender);
     }
     fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, ls);
 }
@@ -246,27 +236,25 @@ static bool selectPeer(fec_line_t *ls, const fec_header_t *header, bool client)
 {
     /* The client can initiate without a handshake. Once it has sent data,
      * only responses addressed to this exact client generation are valid. */
-    const uint64_t expected = client ? ls->sender : 0;
+    const uint64_t expected = client ? fecEncoderSender(ls->encoder) : 0;
     if (header->reply_to != expected)
         return false;
 
     if (! ls->decoder)
         ls->decoder = fecDecoderCreate(ls->worker->codec);
-    if (ls->peer == header->sender)
-        return true;
-    if (! fecDecoderSelectSender(ls->decoder, header))
+    const fec_sender_result_t result = fecDecoderSelectSender(ls->decoder, header);
+    if (result == kFecSenderRetired)
         return false;
 
-    /* A UDP peer can restart on the same address. Never include a previous
-     * client's reply in a block bound to the new client. */
-    if (ls->peer != 0 || ! client)
+    /* Keep a client's pending requests on its first reply. A server's
+     * first request ends any unaddressed block sent by the service. */
+    if (result == kFecSenderChanged || (result == kFecSenderFirst && ! client))
     {
         fecEncoderDiscardPending(ls->encoder);
         cancelWriters(ls);
         discardQueue(ls, &ls->wire);
         discardQueue(ls, &ls->plain);
     }
-    ls->peer = header->sender;
     return true;
 }
 
