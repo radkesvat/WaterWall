@@ -7,15 +7,8 @@ void preconnectclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
     if (spare == NULL)
         return;
 
-    switch (spare->phase)
-    {
-    case kPreConnectClientSpareConnecting:
-        preconnectclientMarkReady(spare);
-        return;
-    case kPreConnectClientSpareReady:
-        return;
-    case kPreConnectClientSpareActive:
+    if (spare->application)
         tunnelPrevDownstreamEst(t, spare->application);
-        return;
-    }
+    else if (! preconnectclientSpareReady(spare))
+        preconnectclientMarkReady(spare);
 }

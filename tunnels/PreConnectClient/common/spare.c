@@ -8,84 +8,16 @@ static preconnectclient_worker_pool_t *preconnectclientSparePool(preconnectclien
     return &ts->workers[lineGetWID(spare->carrier)];
 }
 
-static void preconnectclientRegisterSpare(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
-{
-    spare->owned_prev = NULL;
-    spare->owned_next = pool->owned_spares;
-    if (spare->owned_next != NULL)
-    {
-        spare->owned_next->owned_prev = spare;
-    }
-    pool->owned_spares = spare;
-}
-
-static void preconnectclientUnregisterSpare(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
-{
-    if (spare->owned_prev != NULL)
-    {
-        spare->owned_prev->owned_next = spare->owned_next;
-    }
-    else
-    {
-        assert(pool->owned_spares == spare);
-        pool->owned_spares = spare->owned_next;
-    }
-    if (spare->owned_next != NULL)
-    {
-        spare->owned_next->owned_prev = spare->owned_prev;
-    }
-    spare->owned_next = NULL;
-    spare->owned_prev = NULL;
-}
-
-static void preconnectclientReadyPushBack(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
-{
-    spare->ready_next = NULL;
-    spare->ready_prev = pool->ready_tail;
-    if (pool->ready_tail != NULL)
-    {
-        pool->ready_tail->ready_next = spare;
-    }
-    else
-    {
-        pool->ready_head = spare;
-    }
-    pool->ready_tail = spare;
-    spareMarkEstablished(&pool->refill);
-}
-
 static void preconnectclientReadyRemove(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
 {
-    if (spare->ready_prev != NULL)
-    {
-        spare->ready_prev->ready_next = spare->ready_next;
-    }
-    else
-    {
-        assert(pool->ready_head == spare);
-        pool->ready_head = spare->ready_next;
-    }
-    if (spare->ready_next != NULL)
-    {
-        spare->ready_next->ready_prev = spare->ready_prev;
-    }
-    else
-    {
-        assert(pool->ready_tail == spare);
-        pool->ready_tail = spare->ready_prev;
-    }
-    spare->ready_next = NULL;
-    spare->ready_prev = NULL;
+    assert(preconnectclientSpareReady(spare));
+    list_del_init(&spare->ready_entry);
     spareReleaseUnused(&pool->refill);
 }
 
 static void preconnectclientDetachIdleItem(preconnectclient_spare_t *spare)
 {
-    if (spare->idle_handle == NULL)
-    {
-        return;
-    }
-
+    assert(spare->idle_handle != NULL);
     local_idle_item_t *item = spare->idle_handle;
     spare->idle_handle      = NULL;
     if (! localidletableRemoveIdleItem(item->table, item))
@@ -102,34 +34,31 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     line_t                         *carrier     = spare->carrier;
     line_t                         *application = spare->application;
     const wid_t                     wid         = lineGetWID(carrier);
-    const bool                      taken       = spare->phase == kPreConnectClientSpareActive;
+    const bool                      taken       = application != NULL;
 
     const bool finish_next = origin != kPreConnectClientCloseFromNext;
     const bool finish_prev = taken && origin != kPreConnectClientCloseFromPrev;
 
-    preconnectclientUnregisterSpare(pool, spare);
-    preconnectclientDetachIdleItem(spare);
-
-    switch (spare->phase)
+    list_del(&spare->owned_entry);
+    if (taken)
     {
-    case kPreConnectClientSpareConnecting:
-        spareReleaseOpening(&pool->refill);
-        break;
-    case kPreConnectClientSpareReady:
-        preconnectclientReadyRemove(pool, spare);
-        break;
-    case kPreConnectClientSpareActive:
-        break;
+        tunnelCancelNotify(t, application, false, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+        tunnelCancelNotify(t, carrier, true, kNotifyPressure);
+        tunnelCancelNotify(t, carrier, false, kNotifyIdle);
+    }
+    else
+    {
+        preconnectclientDetachIdleItem(spare);
+        if (preconnectclientSpareReady(spare))
+            preconnectclientReadyRemove(pool, spare);
+        else
+            spareReleaseOpening(&pool->refill);
+
+        // Withdrawal can precede peer Finish. Count each unused failure, even within a batch.
+        if (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn)
+            spareAdvanceBackoff(&pool->refill);
     }
 
-    /* Withdrawal can be observed before the peer Finish reaches us. */
-    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn))
-    {
-        // Each unused failure advances the delay, even within a batch.
-        spareAdvanceBackoff(&pool->refill);
-    }
-
-    preconnectclientCancelProgress(spare);
     const bool failed =
         carrier->aborting || (taken && application->aborting) || wloopIsQuiescing(getCurrentWorkerLoop());
     /* Unlink the pair before any notification. A queued Finish can win
@@ -187,9 +116,9 @@ static void preconnectclientOnUnusedSpareExpire(local_idle_item_t *item)
 
 void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare)
 {
-    assert(spare->phase != kPreConnectClientSpareActive);
+    assert(spare->application == NULL);
     // Finish can wait behind a greeting even after a ready spare lost its write edge.
-    const bool healthy = spare->phase == kPreConnectClientSpareReady && tunnelCanSend(spare->t, spare->carrier, true);
+    const bool healthy = preconnectclientSpareReady(spare) && tunnelCanSend(spare->t, spare->carrier, true);
     if (healthy)
         spareResetBackoff(&preconnectclientSparePool(spare)->refill);
     preconnectclientCloseSpare(spare, healthy ? kPreConnectClientCloseInternal : kPreConnectClientCloseWithdrawn);
@@ -198,7 +127,7 @@ void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare)
 void preconnectclientMarkReady(preconnectclient_spare_t *spare)
 {
     preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
-    assert(spare->phase == kPreConnectClientSpareConnecting);
+    assert(spare->application == NULL && ! preconnectclientSpareReady(spare));
     assert(spare->idle_handle != NULL);
     /* Est cannot make a transport usable after its opening deadline. */
     if (getHRTimeUs() / 1000U >= spare->idle_handle->expire_at_ms)
@@ -214,8 +143,8 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
         preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
         return;
     }
-    spare->phase = kPreConnectClientSpareReady;
-    preconnectclientReadyPushBack(pool, spare);
+    list_add_tail(&spare->ready_entry, &pool->ready_spares);
+    spareMarkEstablished(&pool->refill);
 
     LOGD("PreConnectClient: spare established, wid: %d ready: %u connecting: %u",
          (int) lineGetWID(spare->carrier),
@@ -229,7 +158,7 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     tunnel_t                       *t    = spare->t;
     const wid_t                     wid  = lineGetWID(application);
     preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
-    assert(spare->phase == kPreConnectClientSpareReady && tunnelCanSend(t, spare->carrier, true));
+    assert(preconnectclientSpareReady(spare) && tunnelCanSend(t, spare->carrier, true));
     assert(lineGetWID(application) == lineGetWID(spare->carrier));
 
     preconnectclientReadyRemove(pool, spare);
@@ -275,9 +204,10 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     line_t                   *carrier = lineCreateForTunnel(t, wid);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(carrier), IP_PROTO_TCP);
 
-    *spare = (preconnectclient_spare_t) {.t = t, .carrier = carrier, .phase = kPreConnectClientSpareConnecting};
+    *spare = (preconnectclient_spare_t) {.t = t, .carrier = carrier};
+    list_init(&spare->ready_entry);
+    list_add(&spare->owned_entry, &pool->owned_spares);
     preconnectclientLinestateInitialize(lineGetState(carrier, t), spare);
-    preconnectclientRegisterSpare(pool, spare);
 
     /* Spread renewals for spares opened together. */
     const uint32_t age_ms = ts->unused_timeout_ms - fastRandRange32(0, ts->unused_timeout_ms / 8U);

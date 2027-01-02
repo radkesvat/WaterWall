@@ -12,7 +12,7 @@ input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, i
 
     // Before assignment the server may speak first. Leave arrivals on
     // this carrier, with their original boundaries, until application Est.
-    if (spare->phase != kPreConnectClientSpareActive)
+    if (! spare->application)
     {
         stream_input_t *stream = inputStream(input);
         if (! sbufGetLength(streamArrival(stream)))

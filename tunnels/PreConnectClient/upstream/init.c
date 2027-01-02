@@ -25,26 +25,32 @@ void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     preconnectclient_tstate_t      *ts    = tunnelGetState(t);
     const wid_t                     wid   = lineGetWID(l);
     preconnectclient_worker_pool_t *pool  = &ts->workers[wid];
-    preconnectclient_spare_t       *spare = pool->ready_head;
-    while (spare != NULL)
+    struct list_node               *node, *next;
+    list_for_each_safe(node, next, &pool->ready_spares)
     {
-        /* Retire expired heads before the last submission on this line.
-         * Carrier close always queues behind its own admitted work. */
-        preconnectclient_spare_t *next = spare->ready_next;
+        // Expiry and withdrawal unlink and free the current spare.
+        preconnectclient_spare_t *spare = list_entry(node, preconnectclient_spare_t, ready_entry);
         if (spare->idle_handle->expire_at_ms <= getHRTimeUs() / 1000U)
-            preconnectclientExpireUnusedSpare(spare);
-        else if (lineCanStartWork(spare->carrier, t) && ! tunnelCanSend(t, spare->carrier, true))
-            preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
-        else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasRunnableEntries(spare->carrier) &&
-                 ! tunnelPayloadPending(spare->carrier, false) && ! tunnelPayloadPending(spare->carrier, true))
         {
-            lineResolveInputTransport(t, l, kAddressContextTransportTcp);
-            addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
-            preconnectclientTake(spare, l);
-            return;
+            preconnectclientExpireUnusedSpare(spare);
+            continue;
         }
-        /* An older response or Finish must settle before selection. */
-        spare = next;
+        line_t *carrier = spare->carrier;
+        if (! lineCanStartWork(carrier, t))
+            continue;
+        if (! tunnelCanSend(t, carrier, true))
+        {
+            preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
+            continue;
+        }
+        // An older response or Finish must settle before selection.
+        if (tunnelDispatchHasRunnableEntries(carrier) || tunnelPayloadPending(carrier, false) ||
+            tunnelPayloadPending(carrier, true))
+            continue;
+        lineResolveInputTransport(t, l, kAddressContextTransportTcp);
+        addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
+        preconnectclientTake(spare, l);
+        return;
     }
 
     LOGD("PreConnectClient (%s): pool miss, opening application line normally", t->node != NULL ? t->node->name : "");

@@ -106,19 +106,9 @@ void preconnectclientProgress(tunnel_t *t, line_t *l)
         deliver(spare);
 }
 
-void preconnectclientCancelProgress(preconnectclient_spare_t *spare)
-{
-    if (! spare->application)
-        return;
-    tunnelCancelNotify(spare->t, spare->application, false, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
-    tunnelCancelNotify(spare->t, spare->carrier, true, kNotifyPressure);
-    tunnelCancelNotify(spare->t, spare->carrier, false, kNotifyIdle);
-}
-
 void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application)
 {
     tunnel_t *t        = spare->t;
-    spare->phase       = kPreConnectClientSpareActive;
     spare->application = application;
     preconnectclientLinestateInitialize(lineGetState(application, t), spare);
 

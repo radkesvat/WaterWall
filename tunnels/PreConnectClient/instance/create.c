@@ -139,7 +139,12 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
     }
 
     for (wid_t wid = 0; wid < wc; ++wid)
-        ts->workers[wid].refill = (spare_refill_t) {
+    {
+        preconnectclient_worker_pool_t *pool = &ts->workers[wid];
+        list_init(&pool->owned_spares);
+        list_init(&pool->ready_spares);
+        pool->refill = (spare_refill_t) {
             .owner = t, .open = preconnectclientOpenSpare, .report_refusal = preconnectclientReportQueueRefusal};
+    }
     return t;
 }

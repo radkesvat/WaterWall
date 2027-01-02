@@ -6,13 +6,10 @@ typedef struct preconnectclient_spare_s preconnectclient_spare_t;
 
 typedef struct preconnectclient_worker_pool_s
 {
-    /* Every spare this worker owns, in any phase; drained on worker stop. */
-    preconnectclient_spare_t *owned_spares;
-    /* Established spares not yet taken, oldest first. */
-    preconnectclient_spare_t *ready_head;
-    preconnectclient_spare_t *ready_tail;
-    local_idle_table_t       *unused_spares;
-    spare_refill_t            refill;
+    struct list_head    owned_spares; /* All carriers, including active pairs, until owner cleanup. */
+    struct list_head    ready_spares; /* Established and unused, oldest Est first. */
+    local_idle_table_t *unused_spares;
+    spare_refill_t      refill;
 } preconnectclient_worker_pool_t;
 
 typedef struct preconnectclient_tstate_s
@@ -23,26 +20,22 @@ typedef struct preconnectclient_tstate_s
     MSVC_ATTR_ALIGNED_16 preconnectclient_worker_pool_t workers[] GNU_ATTR_ALIGNED_16;
 } preconnectclient_tstate_t;
 
-typedef enum preconnectclient_spare_phase_e
-{
-    kPreConnectClientSpareConnecting = 0,
-    kPreConnectClientSpareReady,
-    kPreConnectClientSpareActive
-} preconnectclient_spare_phase_e;
-
 struct preconnectclient_spare_s
 {
-    preconnectclient_spare_t      *owned_next;
-    preconnectclient_spare_t      *owned_prev;
-    preconnectclient_spare_t      *ready_next;
-    preconnectclient_spare_t      *ready_prev;
-    local_idle_item_t             *idle_handle;
-    tunnel_t                      *t;
-    line_t                        *carrier;     /* owned, toward next */
-    line_t                        *application; /* borrowed from prev once taken */
-    preconnectclient_spare_phase_e phase;
-    bool                   handing_off;
+    struct list_node   owned_entry;
+    struct list_node   ready_entry;
+    local_idle_item_t *idle_handle;
+    tunnel_t          *t;
+    line_t            *carrier;     /* owned, toward next */
+    line_t            *application; /* borrowed from prev once taken */
+    bool               handing_off;
 };
+
+/* A spare without an application is connecting until it joins the ready queue. */
+static inline bool preconnectclientSpareReady(const preconnectclient_spare_t *spare)
+{
+    return ! list_empty(&spare->ready_entry);
+}
 
 typedef struct preconnectclient_lstate_s
 {
@@ -97,5 +90,4 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
 /* Replies queue until application Init returns. */
 void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);
 void preconnectclientProgress(tunnel_t *t, line_t *l);
-void preconnectclientCancelProgress(preconnectclient_spare_t *spare);
 void preconnectclientAwaitDelivery(preconnectclient_spare_t *spare);

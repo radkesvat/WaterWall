@@ -88,6 +88,18 @@ static preconnectclient_worker_pool_t *box(void)
     return &state()->workers[0];
 }
 
+static preconnectclient_spare_t *firstOwned(void)
+{
+    require(! list_empty(&box()->owned_spares), "expected an owned carrier");
+    return list_first_entry(&box()->owned_spares, preconnectclient_spare_t, owned_entry);
+}
+
+static preconnectclient_spare_t *firstReady(void)
+{
+    require(! list_empty(&box()->ready_spares), "expected a ready carrier");
+    return list_first_entry(&box()->ready_spares, preconnectclient_spare_t, ready_entry);
+}
+
 static spare_refill_t *refill(void)
 {
     return &box()->refill;
@@ -348,7 +360,7 @@ static void runOpen(void)
         dispatchRetry();
     else
         dispatchOpen();
-    require(fixture->opens == opens + 1 && fixture->upstream != NULL && box()->owned_spares != NULL,
+    require(fixture->opens == opens + 1 && fixture->upstream != NULL && ! list_empty(&box()->owned_spares),
             "open did not publish its spare");
 }
 
@@ -381,8 +393,8 @@ static void requireBackoff(uint32_t base)
 
 static void requireRetired(void)
 {
-    require(fixture->upstream == NULL && box()->owned_spares == NULL && refill()->unused_count == 0 &&
-                masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 0 &&
+    require(fixture->upstream == NULL && list_empty(&box()->owned_spares) && list_empty(&box()->ready_spares) &&
+                refill()->unused_count == 0 && masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 0 &&
                 (box()->unused_spares == NULL || localidletableGetItemCount(box()->unused_spares) == 0),
             "failed spare retained its line, ready slot or timeout");
 }
@@ -517,7 +529,7 @@ static void testRecovery(bool expire, bool close_during_take)
     if (expire)
     {
         local_idle_table_t *table = box()->unused_spares;
-        localidletableTestSetNowMS(table, localidletableTestGetDeadline(box()->ready_head->idle_handle));
+        localidletableTestSetNowMS(table, localidletableTestGetDeadline(firstReady()->idle_handle));
         localidletableTestRunExpiry(table);
         requireRetired();
         require(refill()->retry_base_ms == 0 && f.pending_count == 1 && refill()->retry_timer == NULL,
@@ -617,7 +629,7 @@ static void testSingleFlightRecovery(void)
             "queued healthy opens escaped recovery");
 
     // The remaining started connection is allowed to settle, not aborted.
-    f.upstream = box()->owned_spares->carrier;
+    f.upstream = firstOwned()->carrier;
     refuseRetention();
     requireRetired();
     requireBackoff(1000);
@@ -687,6 +699,7 @@ static void testRecoveryRefusals(void)
     const unsigned opens = f.opens;
     require(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
     wloopBeginQuiesce(f.env.loop);
+    tunnelDispatchQuiesce(&f.env.worker);
     preconnectclientTunnelOnWorkerQuiesce(f.client, 0);
     preconnectclientRefill(f.client, 0);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
@@ -743,7 +756,7 @@ static void testExpiredSelection(bool have_fresh)
     refill_fixture_t f;
     fixtureSetupWithMinimum(&f, have_fresh ? 2 : 1);
     runOpen();
-    const uint64_t deadline = box()->ready_head->idle_handle->expire_at_ms;
+    const uint64_t deadline = firstReady()->idle_handle->expire_at_ms;
     sendHeld(7);
     preconnectclient_spare_t *fresh = NULL;
     if (have_fresh)
@@ -752,7 +765,7 @@ static void testExpiredSelection(bool have_fresh)
          * indexed item's expiry key. Leave the first deadline undispatched. */
         localidletableTestSetNowMS(box()->unused_spares, deadline);
         runOpen();
-        fresh = box()->ready_tail;
+        fresh = ((preconnectclient_lstate_t *) lineGetState(f.upstream, f.client))->spare;
         require(fresh->idle_handle->expire_at_ms > deadline, "test spare is not fresh");
         sendHeld(4);
     }
@@ -807,7 +820,7 @@ static void testWithdrawnSelection(bool have_fresh, bool parked)
     {
         f.establish = true;
         runOpen();
-        fresh = box()->ready_tail;
+        fresh = ((preconnectclient_lstate_t *) lineGetState(f.upstream, f.client))->spare;
         sendHeld(4);
     }
     else
@@ -817,7 +830,7 @@ static void testWithdrawnSelection(bool have_fresh, bool parked)
     {
         tunnelCloseFrom(f.next, old);
         require(tunnelReceiverPayloadPending(f.client, old, false) && ! tunnelDispatchHasRunnableEntries(old) &&
-                    ! tunnelCanSend(f.client, old, true) && box()->ready_head->carrier == old,
+                    ! tunnelCanSend(f.client, old, true) && firstReady()->carrier == old,
                 "fixture did not park a closing ready carrier");
     }
     else
@@ -859,9 +872,9 @@ static void testWithdrawnExpiry(bool selection)
     sendHeld(7);
     loseCarrier(f.next, carrier);
     require(lineIsAlive(carrier) && tunnelReceiverPayloadPending(f.client, carrier, false) &&
-                ! tunnelCanSend(f.client, carrier, true) && box()->ready_head->carrier == carrier,
+                ! tunnelCanSend(f.client, carrier, true) && firstReady()->carrier == carrier,
             "withdrawn spare did not keep its queued greeting ahead of Finish");
-    const uint64_t deadline = localidletableTestGetDeadline(box()->ready_head->idle_handle);
+    const uint64_t deadline = localidletableTestGetDeadline(firstReady()->idle_handle);
     if (selection)
     {
         fake_now_us = deadline * 1000U;
@@ -901,13 +914,46 @@ static void testLateEst(void)
     fixtureSetup(&f);
     f.establish = false;
     runOpen();
-    fake_now_us = box()->owned_spares->idle_handle->expire_at_ms * 1000U;
+    fake_now_us = firstOwned()->idle_handle->expire_at_ms * 1000U;
     tunnelPrevDownstreamEst(f.next, f.upstream);
     fake_now_us = 0;
     requireRetired();
     requireBackoff(500);
     require(f.finishes == 1, "late Est did not close the timed-out connecting spare");
     fixtureTeardown();
+}
+
+static void testReadyOrderAndMixedDrain(void)
+{
+    refill_fixture_t f;
+    fixtureSetupWithMinimum(&f, 3);
+    f.establish = false;
+    runOpen();
+    line_t *first = f.upstream;
+    runOpen();
+    line_t *second = f.upstream;
+    sendHeld(7);
+    runOpen(); // The newest carrier is still connecting at shutdown.
+
+    // Readiness follows Est order. A repeated Est must leave the oldest ready spare in place.
+    tunnelPrevDownstreamEst(f.next, second);
+    tunnelPrevDownstreamEst(f.next, first);
+    tunnelPrevDownstreamEst(f.next, second);
+    require(firstReady()->carrier == second && refill()->unused_count == 2 && refill()->connecting_count == 1,
+            "repeated Est changed readiness order or reservation counts");
+
+    line_t *application = applicationLine();
+    require(lineCallWithRef(application, tunnelNextUpstreamInit, f.prev), "selection closed the application");
+    const preconnectclient_lstate_t *ls = lineGetState(application, f.client);
+    require(ls->spare && ls->spare->carrier == second && ls->spare->application == application &&
+                ! preconnectclientSpareReady(ls->spare) && firstReady()->carrier == first && f.handoff_est == 1 &&
+                f.delivered == 7 && refill()->unused_count == 1,
+            "handoff selected the wrong carrier or lost its early greeting");
+    tunnelPrevDownstreamEst(f.next, second);
+    require(f.handoff_est == 2 && refill()->unused_count == 1, "an active carrier Est rejoined the ready queue");
+
+    fixtureTeardown();
+    require(f.aborts == 3 && ! f.finishes, "mixed worker drain did not abort each carrier exactly once");
 }
 
 static void testHealthyOpeningWindow(void)
@@ -927,8 +973,9 @@ static void testHealthyOpeningWindow(void)
     f.establish = true;
     /* Complete the already-initialized opens, then allow queued healthy
      * replenishments to reach the configured maximum. */
-    for (preconnectclient_spare_t *s = box()->owned_spares; s != NULL; s = s->owned_next)
-        tunnelPrevDownstreamEst(f.next, s->carrier);
+    struct list_node *node;
+    list_for_each(node, &box()->owned_spares)
+        tunnelPrevDownstreamEst(f.next, list_entry(node, preconnectclient_spare_t, owned_entry)->carrier);
     while (f.pending_count != 0)
     {
         require(refill()->connecting_count <= kSpareMaxOpening, "refill exceeded the opening window");
@@ -1132,8 +1179,8 @@ static void testDeferredApplicationEOF(bool carrier_finished)
     tunnelCloseAfterInput(f.prev, application, false);
     if (! carrier_finished)
         tunnelReleaseDownstreamInput(f.prev, application);
-    require(tunnelFinishIsDeferred(f.prev, application) && f.delivered == carrier_finished && ! box()->owned_spares &&
-                ! f.aborts && ! f.finishes,
+    require(tunnelFinishIsDeferred(f.prev, application) && f.delivered == carrier_finished &&
+                list_empty(&box()->owned_spares) && ! f.aborts && ! f.finishes,
             "obsolete greeting aborted the reader's earlier write or retained the spare");
     if (! carrier_finished)
     {
@@ -1221,9 +1268,9 @@ static void testPausedHandoffFinish(handoff_result_t result)
             "application failed to hold the suffix");
     triggerCarrier(f.next, f.upstream);
     require(lineIsAlive(application) && ! f.prev_finishes && ! f.finishes && f.delivered == 1 &&
-                tunnelFinishIsDeferred(f.client, box()->owned_spares->carrier),
+                tunnelFinishIsDeferred(f.client, firstOwned()->carrier),
             "carrier Finish passed the retained suffix");
-    line_t *carrier = box()->owned_spares->carrier;
+    line_t *carrier = firstOwned()->carrier;
     if (result == kHandoffCancel)
         tunnelHoldDownstreamInput(f.prev, application);
     if (result == kHandoffExpire)
@@ -1414,6 +1461,7 @@ int main(void)
     testWithdrawnExpiry(true);
     testWithdrawnExpiry(false);
     testLateEst();
+    testReadyOrderAndMixedDrain();
     testHealthyOpeningWindow();
     testFlexibleApplication();
     testFallbackApplicationBypass();
