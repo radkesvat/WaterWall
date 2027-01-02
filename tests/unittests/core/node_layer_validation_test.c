@@ -995,8 +995,7 @@ static tunnel_t *configuredTunnel(node_manager_config_t *cfg, node_t metadata, s
     node->type                = stringDuplicate(metadata.type);
     node->hash_name           = calcHashBytes(node->name, stringLength(node->name));
     node->node_manager_config = cfg;
-    registerNodeInMap(node, cfg);
-    require(! startupFailurePending(), "fixture node registration failed");
+    require(registerNodeInMap(node, cfg), "fixture node registration failed");
     node->instance = tunnelCreate(node, state_size, line_size);
     require(node->instance != NULL, "fixture tunnel construction failed");
     return node->instance;

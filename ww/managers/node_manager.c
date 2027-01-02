@@ -538,8 +538,9 @@ static void validateSingletonNodeType(node_t *node, node_manager_config_t *cfg)
  *
  * @param node Node object.
  * @param cfg Node manager config.
+ * @return true when the config took ownership. On failure the caller still owns the node.
  */
-static void registerNodeInMap(node_t *node, node_manager_config_t *cfg)
+WW_MUST_USE static bool registerNodeInMap(node_t *node, node_manager_config_t *cfg)
 {
     map_node_t *map = &(cfg->node_map);
 
@@ -555,14 +556,14 @@ static void registerNodeInMap(node_t *node, node_manager_config_t *cfg)
              "internal child nodes must remain private to their parent tunnel",
              configPolicyDiagnostic(node->name));
         startupFailureRecord(1);
-        return;
+        return false;
     }
 
     if (map_node_t_contains(map, node->hash_name))
     {
         LOGF("NodeManager: duplicate node \"%s\" (hash: %lx) ", configPolicyDiagnostic(node->name), node->hash_name);
         startupFailureRecord(1);
-        return;
+        return false;
     }
 
     if (map_node_t_size(map) >= kMaxNodesPerConfig)
@@ -571,20 +572,20 @@ static void registerNodeInMap(node_t *node, node_manager_config_t *cfg)
              configPolicyDiagnostic(cfg->config_file->file_path),
              kMaxNodesPerConfig);
         startupFailureRecord(1);
-        return;
+        return false;
     }
     validateSingletonNodeType(node, cfg);
     if (UNLIKELY(startupFailurePending()))
     {
-        return;
+        return false;
     }
-    map_node_t_result result = map_node_t_insert(map, node->hash_name, node);
-
-    if (result.ref == NULL || ! result.inserted)
+    if (! map_node_t_insert(map, node->hash_name, node).inserted)
     {
         LOGF("NodeManager: failed to register node \"%s\"", configPolicyDiagnostic(node->name));
         startupFailureRecord(1);
+        return false;
     }
+    return true;
 }
 
 void nodemanagerCreateNodeInstance(node_manager_config_t *cfg, cJSON *node_json)
@@ -617,8 +618,7 @@ void nodemanagerCreateNodeInstance(node_manager_config_t *cfg, cJSON *node_json)
     }
     setupNodeProperties(
         new_node, node_name, node_type, node_next, node_version, hash_name, hash_type, hash_next, node_json, cfg);
-    registerNodeInMap(new_node, cfg);
-    if (UNLIKELY(startupFailurePending() && ! map_node_t_contains(&cfg->node_map, new_node->hash_name)))
+    if (UNLIKELY(! registerNodeInMap(new_node, cfg)))
     {
         nodemanagerDestroyNode(new_node);
     }
