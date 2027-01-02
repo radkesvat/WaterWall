@@ -17,11 +17,7 @@ void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls)
     if (ls->reserved_charge)
         discard atomicSubU64(&ls->response_owner->response_charge, ls->reserved_charge);
     bufferqueueDestroy(&ls->response_queue);
-    if (ls->active_response != NULL)
-    {
-        bufferpoolReuseBuffer(ls->pool, ls->active_response);
-    }
-    bufferbudgetReservationRelease(&ls->active_response_cost);
+    bufferbudgetReservationRelease(&ls->delivery_cost);
     bufferbudgetAssertEmpty(&ls->response_budget);
     lineZeroState(ls, sizeof(*ls));
 }

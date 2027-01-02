@@ -22,8 +22,8 @@
  * in every build. Claimed body bytes must already be in the private pipe;
  * empty bodies need no initialized pipe. Mixed ordinary/splice entries preserve
  * FIFO order.
- * While queued, neither payload nor length may be changed through a retained alias;
- * pop first before consuming or modifying an entry.
+ * The queue alone may change an entry while it is queued. Use its prefix
+ * and tail operations or pop the buffer before modifying it.
  */
 
 typedef struct buffer_queue_s buffer_queue_t;
@@ -180,6 +180,12 @@ sbuf_t *bufferqueuePopFront(buffer_queue_t *self);
  * @return A pointer to the sbuf_t at the front of the queue, or NULL if the queue is empty.
  */
 const sbuf_t *bufferqueueFront(const buffer_queue_t *self);
+
+/** Consume a strict prefix of the front ordinary buffer. Requires a nonempty
+ * queue and 0 < bytes < the front length. The suffix stays at the front
+ * with the same allocation charge. Only the logical byte totals decrease.
+ * Pop whole entries, including empty ones, to take ownership. */
+void bufferqueueConsumeFrontPrefix(buffer_queue_t *self, size_t bytes);
 
 /** Available in-place space in the final ordinary entry. Empty queues and
  * splice tails have no append space. */

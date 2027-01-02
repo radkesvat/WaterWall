@@ -50,7 +50,6 @@ void quicRetire(quic_context_t *context, bool fail_stream)
     if (context->next != NULL)
         context->next->previous = context->previous;
     context->previous = context->next = NULL;
-    quicReleaseActiveApplication(context);
     bufferqueueDestroy(&context->application);
     bufferqueueDestroy(&context->input);
     bufferbudgetAssertEmpty(&context->application_budget);
@@ -128,7 +127,7 @@ void quicFail(quic_context_t *context, const char *reason)
              (unsigned) context->wid,
              reason,
              application.bytes,
-             quicApplicationEntries(context),
+             bufferqueueGetEntryCount(&context->application),
              application.charge,
              storage.send_bytes,
              storage.send_entries,

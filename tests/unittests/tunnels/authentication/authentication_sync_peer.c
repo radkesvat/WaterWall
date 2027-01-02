@@ -58,8 +58,7 @@ bool authTestPeerOutputPending(tunnel_t *server, line_t *line)
     authenticationserver_lstate_t *ls = lineGetState(line, server);
     /* Waiting only for the final charge release would also run unrelated
      * account reporting work before the caller's explicit worker turn. */
-    return tunnelWakePending(&ls->response_wake) &&
-           (ls->active_response != NULL || bufferqueueGetEntryCount(&ls->response_queue) != 0);
+    return tunnelWakePending(&ls->response_wake) && bufferqueueGetEntryCount(&ls->response_queue) != 0;
 }
 void authTestPeerEnableSync(tunnel_t *t)
 {

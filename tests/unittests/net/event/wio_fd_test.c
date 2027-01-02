@@ -2302,9 +2302,11 @@ static void testSpliceBufferQueue(void)
                 bufferqueueGetEntryCount(&queue) == 3,
             "mixed active retention disappeared");
     bufferbudgetReservationReduce(&active, bufferbudgetGetCost(a));
-    sbuf_t *remainder = a;
-    require(bufferqueueTryPushFrontReserved(&queue, &remainder, &active) && remainder == a &&
-                bufferqueueGetLength(&queue) == 13 && bufferqueueGetEntryCount(&queue) == 4,
+    require(active.cost.bytes == 2 && active.cost.charge == sbufGetQueueCharge(a) && budget.used.bytes == 13,
+            "splice reservation retained consumed bytes or charge");
+    bufferbudgetReservationRelease(&active);
+    require(bufferqueuePushFront(&queue, a) == a && bufferqueueGetLength(&queue) == 13 &&
+                bufferqueueGetEntryCount(&queue) == 4,
             "partial splice reinsertion changed ownership or byte accounting");
     charge += sbufGetQueueCharge(a);
     require(bufferqueueGetCharge(&queue) == charge, "splice reinsertion used its old capacity charge");
@@ -3436,10 +3438,14 @@ static void testBufferQueueCharge(void)
     require(bufferqueueGetCharge(&queue) == 0 && bufferqueueGetCharge(&moved) == charge &&
                 bufferqueueGetLength(&moved) == 5,
             "whole-queue ownership transfer lost charge or left it in the source");
+    bufferqueueConsumeFrontPrefix(&moved, 1);
+    require(bufferqueueFront(&moved) == b && sbufGetLength(b) == 1 && sbufReadUI8(b) == 'e' &&
+                bufferqueueGetLength(&moved) == 4 && bufferqueueGetEntryCount(&moved) == 3 &&
+                bufferqueueGetCharge(&moved) == charge,
+            "partial ordinary consumption moved the front or changed its allocation charge");
     const size_t b_charge = sbufGetQueueCharge(b);
     require(bufferqueuePopFront(&moved) == b && bufferqueueGetCharge(&moved) == charge - b_charge,
             "pop did not release the queued charge");
-    sbufShiftRight(b, 1);
     b = bufferqueuePushBack(&moved, b);
     require(bufferqueueGetCharge(&moved) == charge && bufferqueueGetLength(&moved) == 4,
             "partial ordinary consumption changed retained capacity charge");
@@ -3524,30 +3530,20 @@ static void testSharedBudget(void)
     sbuf_t *extra    = sbufCreate(1);
     sbuf_t *original = extra;
     require(! bufferqueueTryPushFront(&b, &extra) && extra == original, "shared refusal changed ownership");
+    bufferqueueConsumeFrontPrefix(&a, 1);
+    require(bufferqueueFront(&a) == input && sbufReadUI8(input) == 'b' && sbufGetLength(input) == 1 &&
+                bufferqueueGetEntryCount(&a) == 1 && bufferqueueGetLength(&a) == 1 &&
+                bufferqueueGetCharge(&a) == charge && budget.used.bytes == 1 && budget.used.charge == charge,
+            "a queued suffix must retain its entry and charge but release the consumed bytes");
     buffer_budget_reservation_t active = {0};
     input                              = bufferqueuePopFrontReserved(&a, &active);
-    require(budget.used.charge == charge && bufferqueueGetEntryCount(&a) == 0 && a.total_charge == 0,
-            "reserved pop uncharged");
+    require(active.cost.bytes == 1 && active.cost.charge == charge && budget.used.charge == charge &&
+                bufferqueueGetEntryCount(&a) == 0 && ! bufferqueueGetLength(&a) && ! bufferqueueGetCharge(&a),
+            "reserved pop lost the suffix cost");
     require(! bufferqueueTryPushBack(&b, &extra), "active allowance disappeared");
-    sbufShiftRight(input, 1);
-    bufferbudgetReservationSetBytes(&active, 1);
-#if WW_HAVE_SPLICE
-    for (unsigned front = 0; front < 2; ++front)
-    {
-        sbuf_t *before        = input;
-        fail_queue_allocation = true;
-        bool accepted         = front ? bufferqueueTryPushFrontReserved(&b, &input, &active)
-                                      : bufferqueueTryPushBackReserved(&b, &input, &active);
-        require(! accepted && ! fail_queue_allocation && input == before && active.budget == &budget &&
-                    budget.used.bytes == 1 && sbufReadUI8(input) == 'b',
-                "failed transfer lost reservation");
-    }
-#endif
-    require(bufferqueueTryPushFrontReserved(&b, &input, &active) && active.budget == NULL, "reserved transfer");
-    input = bufferqueuePopFrontReserved(&b, &active);
-    require(bufferqueueTryPushBackReserved(&a, &input, &active), "reserved back transfer double charged");
-    input = bufferqueuePopFrontReserved(&a, &active);
-    require(bufferqueueTryPushBackReserved(&b, &input, &active), "reserved return transfer");
+    bufferbudgetReservationRelease(&active);
+    bufferbudgetAssertEmpty(&budget);
+    require(bufferqueueTryPushBack(&b, &input), "suffix admission failed after reservation release");
     bufferqueueDestroy(&a);
     require(budget.used.charge == charge, "sibling destruction erased usage");
     buffer_queue_t moved = b;

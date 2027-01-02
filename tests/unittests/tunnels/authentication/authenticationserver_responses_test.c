@@ -198,9 +198,18 @@ static input_result_t output(tunnel_t *t, line_t *l, input_t *input)
     ++depth;
     maximum_depth = max(maximum_depth, depth);
     ++callbacks;
-    authenticationserver_lstate_t *ls = lineGetState(l, server);
-    twfRequire(ls->active_response_cost.budget == &ls->response_budget && ls->active_response_cost.cost.charge != 0,
-               "active response reservation released before delivery returned");
+    authenticationserver_lstate_t *ls   = lineGetState(l, server);
+    const buffer_budget_cost_t     used = bufferbudgetGetUsage(&ls->response_budget);
+    if (ls->delivery_cost.budget)
+        twfRequire(ls->delivery_cost.budget == &ls->response_budget && ls->delivery_cost.cost.charge &&
+                       ls->delivery_cost.cost.bytes == sbufGetLength(b),
+                   "final handoff lost its delivery reservation");
+    else
+        twfRequire(sbufGetLength(b) == kAuthenticationServerOutputChunkSize && bufferqueueFront(&ls->response_queue),
+                   "nonfinal handoff lost its queued suffix");
+    twfRequire(used.charge == bufferqueueGetCharge(&ls->response_queue) + ls->delivery_cost.cost.charge &&
+                   used.bytes == bufferqueueGetLength(&ls->response_queue) + ls->delivery_cost.cost.bytes,
+               "response queue and delivery no longer account for the response budget");
     twfRequire(sbufGetLength(b) <= kAuthenticationServerOutputChunkSize, "oversized transport handoff");
     twfRequire(sbufGetAllocationCharge(b) < 128U * 1024U, "oversized transport allocation charge");
     twfRequire(sbufGetHeadroom(b) >= 64, "chunk lost chain padding");
@@ -661,7 +670,7 @@ static void testBlockedOutput(void)
     wloopLeaveOperation(env.loop);
     request(2);
     twfRequire(! callbacks && tunnelReceiverPayloadPending(owner, line, false) &&
-                   ls->active_response_cost.budget == &ls->response_budget &&
+                   ls->delivery_cost.budget == &ls->response_budget &&
                    bufferqueueGetEntryCount(&ls->response_queue) == 1 &&
                    tunnelNotifyPending(server, line, false, kNotifyDelivery) && ! tunnelWakePending(&ls->response_wake),
                "blocked reply lost its reservation or polled");
@@ -687,10 +696,13 @@ static void testBlockedResponseSuffix(bool pause)
     const size_t length               = kAuthenticationServerOutputChunkSize + 3;
     sbuf_t      *response             = bufferpoolGetBestFit(env.pool, length, 64);
     memorySet(sbufAppendSpaceInPlace(response, length), 'x', length);
+    const size_t charge = sbufGetQueueCharge(response);
     twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "queue response behind a held input");
     twfRequire(tunnelYieldWriter(server, line, false) == kTunnelFlowWaiting, "response writer turn refused");
-    twfRequire(lineCanStartWork(line, server) && callbacks == 1 && ls->active_response &&
-                   sbufGetLength(ls->active_response) == 3 && ! lineQueuedCost(line, false).charge &&
+    twfRequire(lineCanStartWork(line, server) && callbacks == 1 && ! ls->delivery_cost.budget &&
+                   bufferqueueGetEntryCount(&ls->response_queue) == 1 &&
+                   bufferqueueGetLength(&ls->response_queue) == 3 &&
+                   bufferqueueGetCharge(&ls->response_queue) == charge && ! lineQueuedCost(line, false).charge &&
                    ! tunnelWakePending(&ls->response_wake) && tunnelRetryPending(server, line, false),
                "the writer lost its private suffix or polled a closed gate");
     if (pause)

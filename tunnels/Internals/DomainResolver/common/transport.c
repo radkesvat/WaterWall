@@ -514,7 +514,7 @@ static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t
         dnsTransportSetError(EBADF);
         return -1;
     }
-    sbuf_t *buf = bufferqueuePopFront(&socket->input);
+    const sbuf_t *buf = bufferqueueFront(&socket->input);
     if (buf == NULL)
     {
         if (socket->failed)
@@ -535,15 +535,11 @@ static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t
         memoryCopy(address, &socket->peer, min((size_t) *address_length, (size_t) peer_length));
         *address_length = peer_length;
     }
-    if (socket->tcp && copied < sbufGetLength(buf))
-    {
-        sbufShiftRight(buf, copied);
-        /* The exact entry was just removed; its smaller replacement cannot
-         * exceed the unchanged worker budget or require a new queue slot. */
-        bufferqueuePushFront(&socket->input, buf);
-    }
-    else
-        bufferpoolReuseBuffer(getWorkerBufferPool(transport->wid), buf);
+    // A short datagram read consumes one record. TCP keeps the unread suffix.
+    if (! socket->tcp || copied == sbufGetLength(buf))
+        bufferpoolReuseBuffer(getWorkerBufferPool(transport->wid), bufferqueuePopFront(&socket->input));
+    else if (copied)
+        bufferqueueConsumeFrontPrefix(&socket->input, copied);
 
     // Queued bytes belong to the virtual socket even after line cleanup.
     // Reopening the line's receive gate is a separate owner operation.

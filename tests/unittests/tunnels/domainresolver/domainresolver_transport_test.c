@@ -1412,8 +1412,18 @@ int main(int argc, char **argv)
                "send accepted an unrelated DNS peer port");
     tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 3, 'X'));
     tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 3, 'Y'));
+    const buffer_queue_t *queue  = &dnsTransportSocket(transport, handle)->input;
+    const sbuf_t         *first  = bufferqueueFront(queue);
+    const size_t          charge = bufferqueueGetCharge(queue);
+    twfRequire(dnsTransportReceive(handle, received, 0, 0, NULL, NULL, transport) == 0 &&
+                   bufferqueueFront(queue) == first && bufferqueueGetLength(queue) == 6,
+               "a zero-length TCP read consumed input");
     twfRequire(dnsTransportReceive(handle, received, 2, 0, NULL, NULL, transport) == 2 && received[0] == 'X',
                "partial TCP receive lost bytes");
+    twfRequire(bufferqueueFront(queue) == first && bufferqueueGetLength(queue) == 4 &&
+                   bufferqueueGetCharge(queue) == charge && transport->input_budget.used.charge == charge &&
+                   transport->input_budget.used.bytes == 4,
+               "partial TCP receive released or replaced the queued allocation");
     twfRequire(dnsTransportReceive(handle, received, 8, 0, NULL, NULL, transport) == 1 && received[0] == 'X',
                "TCP receive reordered a partial suffix");
     twfRequire(dnsTransportReceive(handle, received, 8, 0, NULL, NULL, transport) == 3 && received[0] == 'Y',
@@ -1448,6 +1458,11 @@ int main(int argc, char **argv)
     twfRequire(dnsTransportConnect(bounded, &peer.sa, sizeof(peer.sin), 0, transport) == 0, "UDP connect failed");
     dnsTransportState(transport, closed, 1, 1);
     twfRequire(! dnsTransportSocket(transport, bounded)->write_interest, "stale readiness affected a new handle");
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 3, 'Z'));
+    twfRequire(dnsTransportReceive(bounded, received, 2, 0, NULL, NULL, transport) == 2 && received[0] == 'Z' &&
+                   ! bufferqueueGetEntryCount(&dnsTransportSocket(transport, bounded)->input),
+               "a short UDP read retained a suffix");
+    bufferbudgetAssertEmpty(&transport->input_budget);
     for (unsigned i = 0; i <= kDnsTransportMaxInputEntries; ++i)
         tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
     twfRequire(! lineIsAlive(observed_line), "input entry overflow failed to close owned DNS line");

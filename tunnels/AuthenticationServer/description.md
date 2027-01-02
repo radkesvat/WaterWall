@@ -748,11 +748,12 @@ acknowledge uncertain reports from the old lineage.
 - The current authenticated outer message payload limit is 16 MiB; unauthenticated payload is limited to 16 KiB.
 - The current request data limit is 16 MiB.
 - The current response payload limit is 16 MiB.
-- Queued and active responses share 16 MiB plus the 20-byte envelope in logical storage, and 32 MiB
+- Queued responses and final handoffs share 16 MiB plus the 20-byte envelope in logical storage, and 32 MiB
   allocation charge per line. The aggregate response allocation limit across a server's lines
   is 256 MiB. Refusal closes only that line and releases its retained storage.
 - Responses drain in FIFO order through at most 16 KiB stream chunks, preserving chain padding across
-  worker turns. The server waits for a writable output and keeps active buffers charged until delivery.
+  worker turns. The server waits for writable output and counts the original allocation
+  against both budgets until delivery of that response's last chunk settles.
 - Temporary construction retains at most one bounded response frame, one growing message (each at most 16 MiB plus
   envelope), one bounded serialized JSON text (16 MiB plus five spare printer bytes), and one output chunk. Allocation
   replacement may briefly overlap old/new storage. Message construction grows capacity geometrically within the cap. JSON trees, account tables, pools and transport queues are separate;

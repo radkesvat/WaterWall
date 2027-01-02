@@ -848,13 +848,17 @@ static void serviceFinishDuringPartialResponse(void)
     uint8_t input[kLargeResponseBytes];
     for (size_t i = 0; i < sizeof(input); ++i)
         input[i] = (uint8_t) i;
-    line_t *service = tcpService(&f);
-    tunnelPrevDownstreamPayload(f.next, service, estBytes(service, input, sizeof(input)));
+    line_t      *service  = tcpService(&f);
+    sbuf_t      *response = estBytes(service, input, sizeof(input));
+    const size_t charge   = sbufGetQueueCharge(response);
+    tunnelPrevDownstreamPayload(f.next, service, response);
     vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
     twfRequire(! lineIsAlive(service) && lineIsAlive(f.line) && wire->tcp_service_line == NULL && wire->next_finished &&
                    tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) &&
+                   bufferqueueGetEntryCount(&wire->pending_down) == 2 &&
+                   sbufGetQueueCharge(bufferqueueFront(&wire->pending_down)) == charge &&
                    bufferbudgetGetUsage(&wire->response_budget).bytes == sizeof(input) - VMESS_TCP_RECORD_SIZE + 4,
-               "service retirement lost the active suffix or its nested reply reservation");
+               "service retirement lost the queued suffix charge or its nested reply");
     twfRequire(tunnelFinishIsDeferred(f.node, f.line) && lineHasCloseDeadline(f.line) &&
                    ! lineRunnableEventCount(f.line),
                "service EOF lost the wire deadline behind a blocked response");

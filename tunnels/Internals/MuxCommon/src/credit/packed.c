@@ -82,14 +82,14 @@ sbuf_t *muxPackedTake(buffer_queue_t *queue, size_t bytes, uint16_t padding, buf
     assert(sbufGetQueueCharge(result) == charge);
     while (bytes != 0)
     {
-        sbuf_t      *block = bufferqueuePopFront(queue);
+        const sbuf_t *block = bufferqueueFront(queue);
         const size_t count = min(bytes, sbufGetLength(block));
-        sbufMoveTo(result, block, count);
+        sbufAppendBytesInPlace(result, sbufGetRawPtr(block), count);
         bytes -= count;
-        if (sbufGetLength(block) == 0)
-            bufferpoolReuseBuffer(pool, block);
+        if (count == sbufGetLength(block))
+            bufferpoolReuseBuffer(pool, bufferqueuePopFront(queue));
         else
-            bufferqueuePushFront(queue, block);
+            bufferqueueConsumeFrontPrefix(queue, count);
     }
     return result;
 }

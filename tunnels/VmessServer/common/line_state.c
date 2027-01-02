@@ -38,7 +38,6 @@ void vmessserverLinestateDestroy(vmessserver_lstate_t *ls)
     vmessserverAuthLineDetach(ls);
     vmessBodyDestroy(&ls->input_crypto);
     vmessBodyDestroy(&ls->output_crypto);
-    bufferbudgetReservationRelease(&ls->response_reservation);
     addresscontextReset(&ls->udp_target);
     bufferqueueDestroy(&ls->pending_down);
     fallbackReplayDestroy(&ls->fallback);

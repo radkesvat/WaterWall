@@ -148,15 +148,14 @@ struct vmessserver_lstate_s
     bool                                  next_finished;
     line_t *waiting_for_remote; // Exact member whose delivery, capacity or retirement unblocks the parser.
 
-    size_t                      unauth_bytes;
-    uint16_t                    request_length;
-    buffer_budget_reservation_t response_reservation;
-    tunnel_t                   *tunnel;
-    line_t                     *line;
-    line_t                     *client_line;
-    line_t                     *tcp_service_line;
-    line_t                     *udp_remote_line;
-    address_context_t           udp_target;
+    size_t            unauth_bytes;
+    uint16_t          request_length;
+    tunnel_t         *tunnel;
+    line_t           *line;
+    line_t           *client_line;
+    line_t           *tcp_service_line;
+    line_t           *udp_remote_line;
+    address_context_t udp_target;
     /* Packetaddr uses a bounded associative table. Keys are the immutable
      * udp_target stored in each backend, never its connector-mutated context. */
     line_t              **udp_destinations;

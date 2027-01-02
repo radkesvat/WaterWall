@@ -131,8 +131,7 @@ typedef struct authenticationserver_lstate_s
     authenticationserver_tstate_t *response_owner;
     buffer_queue_t                 response_queue;
     buffer_budget_t                response_budget;
-    buffer_budget_reservation_t    active_response_cost;
-    sbuf_t                        *active_response;
+    buffer_budget_reservation_t    delivery_cost;
     buffer_pool_t                 *pool;
     tunnel_wake_t                  response_wake;
     tunnel_t                      *response_tunnel;

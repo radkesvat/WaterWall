@@ -1,15 +1,5 @@
 #include "runtime.h"
 
-void quicReleaseActiveApplication(quic_context_t *context)
-{
-    if (context->active_application != NULL)
-    {
-        bufferpoolReuseBuffer(context->pool, context->active_application);
-        context->active_application = NULL;
-        bufferbudgetReservationRelease(&context->application_reservation);
-    }
-}
-
 bool quicFeedCarrierDatagram(quic_context_t *context)
 {
     sbuf_t *buffer = bufferqueuePopFront(&context->input);
@@ -47,7 +37,7 @@ static bool quicAdmitApplication(quic_context_t *context, sbuf_t *buffer)
     const buffer_budget_cost_t used    = bufferbudgetGetUsage(&context->application_budget);
     const buffer_budget_cost_t cost    = bufferbudgetGetCost(buffer);
     const size_t               marker  = quicPendingMarker(context, &storage);
-    const size_t               entries = quicApplicationEntries(context);
+    const size_t               entries = bufferqueueGetEntryCount(&context->application);
     if (cost.bytes + used.bytes + storage.send_bytes + marker > state->max_bytes ||
         1 + entries + storage.send_entries + marker > state->max_buffers ||
         cost.charge + used.charge + storage.send_allocation + marker > (size_t) state->max_bytes * 2)

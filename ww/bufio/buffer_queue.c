@@ -264,6 +264,17 @@ const sbuf_t *bufferqueueFront(const buffer_queue_t *self)
     return *ww_sbuffer_queue_t_front(&self->q);
 }
 
+void bufferqueueConsumeFrontPrefix(buffer_queue_t *self, size_t bytes)
+{
+    assert(bufferqueueGetEntryCount(self) > 0);
+    sbuf_t *front = *ww_sbuffer_queue_t_front(&self->q);
+    assert(! sbufIsSplice(front) && bytes > 0 && bytes < sbufGetLength(front));
+    sbufShiftRight(front, bytes);
+    self->total_len -= bytes;
+    if (self->budget != NULL)
+        bufferbudgetReleaseBytes(self->budget, bytes);
+}
+
 size_t bufferqueueBackTailroom(const buffer_queue_t *self)
 {
     if (ww_sbuffer_queue_t_size(&self->q) == 0)

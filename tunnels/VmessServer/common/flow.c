@@ -1,6 +1,5 @@
 #include "../../Internals/paired_pressure.h"
 #include "internal.h"
-#include "loggers/network_logger.h"
 
 static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted);
 
@@ -156,13 +155,12 @@ static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
             if (! bufferqueueGetEntryCount(&ls->pending_down))
                 break;
         }
-        admitted               = false;
-        sbuf_t      *out       = bufferqueuePopFrontReserved(&ls->pending_down, &ls->response_reservation);
-        const size_t available = sbufGetLength(out);
+        admitted                = false;
+        const sbuf_t *out       = bufferqueueFront(&ls->pending_down);
+        const size_t  available = sbufGetLength(out);
         if (! available)
         {
-            bufferbudgetReservationRelease(&ls->response_reservation);
-            lineReuseBuffer(line, out);
+            lineReuseBuffer(line, bufferqueuePopFront(&ls->pending_down));
             continue;
         }
         assert(tcp || available <= vmessBodyMaxPlaintext(ls->output_crypto.security, ls->output_crypto.options));
@@ -171,8 +169,7 @@ static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
         sbuf_t          *frame = encodeFrame(line, ls, sbufGetRawPtr(out), take, false, &status);
         if (! frame)
         {
-            bufferbudgetReservationRelease(&ls->response_reservation);
-            lineReuseBuffer(line, out);
+            lineReuseBuffer(line, bufferqueuePopFront(&ls->pending_down));
             if (status == kVmessCounterExhausted)
             {
                 vmessserverReason(ls, kVmessServerReasonStrictExhaustion);
@@ -185,23 +182,12 @@ static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
                 tunnelCloseFrom(t, line);
             return false;
         }
-        /* Publish the remainder before a callback can append or retire
-         * the service. Moving its reservation never charges the body twice. */
+        /* Publish the TCP suffix before a callback can append another
+         * reply or retire the service. A UDP reply always fits one record. */
         if (take < available)
-        {
-            sbufShiftRight(out, take);
-            bufferbudgetReservationSetBytes(&ls->response_reservation, available - take);
-            if (! bufferqueueTryPushFrontReserved(&ls->pending_down, &out, &ls->response_reservation))
-            {
-                LOGF("VmessServer: failed to restore a reserved response suffix");
-                abortProgramNow(1);
-            }
-        }
+            bufferqueueConsumeFrontPrefix(&ls->pending_down, take);
         else
-        {
-            bufferbudgetReservationRelease(&ls->response_reservation);
-            lineReuseBuffer(line, out);
-        }
+            lineReuseBuffer(line, bufferqueuePopFront(&ls->pending_down));
         ++sent;
         tunnelPrevDownstreamPayload(t, line, frame);
     }

@@ -1340,14 +1340,18 @@ static void testCarrierAllocationCharge(void)
     }
 }
 
-static void sendApplicationBytes(est_fixture_t *f, const void *bytes, size_t length)
+static void sendApplicationBuffer(est_fixture_t *f, sbuf_t *buffer)
 {
-    line_t *app    = applicationLine(f);
-    sbuf_t *buffer = estBytes(app, bytes, length);
+    line_t *app = applicationLine(f);
     if (fixtureIsClient(f))
         tunnelNextUpstreamPayload(f->prev, app, buffer);
     else
         tunnelPrevDownstreamPayload(f->next, app, buffer);
+}
+
+static void sendApplicationBytes(est_fixture_t *f, const void *bytes, size_t length)
+{
+    sendApplicationBuffer(f, estBytes(applicationLine(f), bytes, length));
 }
 
 static void sendApplication(est_fixture_t *f, const char *bytes)
@@ -2291,6 +2295,52 @@ static void testPausedReaderDrain(void)
     }
 }
 
+static void testSplitApplicationWrite(void)
+{
+    uint8_t expected[kHeldReplyBytes];
+    for (size_t i = 0; i < sizeof(expected); ++i)
+        expected[i] = (uint8_t) (i * 13 + i / 251);
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        est_fixture_t f;
+        setupPeer(&f, client != 0);
+        handshakePeer(&f);
+        pauseReader(&f);
+
+        /* The 128 KiB charge limit fits the backing and the first 16 KiB
+         * copy, but the last 8 KiB must wait for the first ACK. */
+        sbuf_t *buffer = twfTrackAcquired(sbufCreate(108 * 1024));
+        sbufAppendBytesInPlace(buffer, expected, sizeof(expected));
+        const size_t charge = sbufGetQueueCharge(buffer);
+        sendApplicationBuffer(&f, buffer);
+        twfRequire(lineIsAlive(carrierLine(&f)), "carrier closed on the first split QUIC write");
+        quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
+        twfRequire(context && applicationHeld(&f), "split QUIC write did not retain allocation pressure");
+        const sbuf_t              *front  = bufferqueueFront(&context->application);
+        const size_t               suffix = sizeof(expected) - WW_QUIC_WRITE_CHUNK;
+        const buffer_budget_cost_t queued = bufferbudgetGetUsage(&context->application_budget);
+        ww_quic_storage_t          storage;
+        ww_quic_engine_storage(context->engine, &storage);
+        twfRequire(bufferqueueGetEntryCount(&context->application) == 1 && sbufGetLength(front) == suffix &&
+                       memoryEqual(sbufGetRawPtr(front), expected + WW_QUIC_WRITE_CHUNK, suffix) &&
+                       queued.bytes == suffix && queued.charge == charge && storage.send_bytes >= WW_QUIC_WRITE_CHUNK &&
+                       storage.send_allocation + charge + suffix >
+                           bufferbudgetGetLimits(&context->application_budget).charge,
+                   "split QUIC write lost its suffix or released its allocation before the ACK");
+        finishApplication(&f);
+        twfRequire(! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
+                   "application Finish did not leave the carrier to drain the split write");
+        context = quicGetContext(f.node, carrierLine(&f));
+        twfRequire(context && ! context->fin_sent && bufferqueueGetLength(&context->application) == suffix,
+                   "application Finish overtook the queued QUIC suffix");
+        requireCarrierOpen(&f);
+        waitForPausedReply(&f, expected);
+        destroyPeer(&f);
+    }
+}
+
 static void testPausedReaderStop(void)
 {
     for (unsigned client = 0; client < 2; ++client)
@@ -2385,7 +2435,8 @@ static void testFinishBeforeReadiness(void)
     twfRequire(! ww_quic_engine_ready(peer.engine), "pre-readiness fixture already completed handshake");
     sendApplication(&f, "queued");
     quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
-    twfRequire(lineInputCost(applicationLine(&f), true).charge == 0 && quicApplicationEntries(context) == 1 &&
+    twfRequire(lineInputCost(applicationLine(&f), true).charge == 0 &&
+                   bufferqueueGetEntryCount(&context->application) == 1 &&
                    bufferbudgetGetUsage(&context->application_budget).bytes == 6,
                "pre-readiness write did not transfer from WW to the QUIC send budget");
     finishApplication(&f);
@@ -2567,6 +2618,7 @@ int main(void)
     TEST_RUN_CASE(testPeerFinish);
     TEST_RUN_CASE(testSlowReader);
     TEST_RUN_CASE(testPausedReaderDrain);
+    TEST_RUN_CASE(testSplitApplicationWrite);
     TEST_RUN_CASE(testFinishBehindSendGate);
     TEST_RUN_CASE(testCarrierFinishWithParkedReply);
     TEST_RUN_CASE(testReceiveDrainLifecycle);

@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 179
+EXPECTED_TOTAL_ABORTS = 178
 
 
 # ---------------------------------------------------------------------------
@@ -268,8 +268,6 @@ MANIFEST = [
      "FEC codecs must outlive all borrowed line callbacks"),
     ("tunnels/RealityServer/instance/destroy.c", "realityserverTunnelstateDestroy", 1, "LOGF",
      "RealityServer cannot destroy its worker table with live visitors"),
-    ("tunnels/VmessServer/common/flow.c", "vmessserverDrainResponse", 1, "LOGF",
-     "a reserved response suffix must fit back in its FIFO"),
     ("tunnels/IpManipulator/common/flow_table.c", "flowtableAbortStructuralCorruption", 1, "LOGF",
      "runtime table invariant: IpManipulator heap or bucket corruption before unsafe mutation"),
     ("tunnels/Internals/MuxCommon/src/mux_line.c", "muxLeaveConnection", 2, "LOGF",

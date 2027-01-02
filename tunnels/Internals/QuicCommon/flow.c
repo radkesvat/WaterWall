@@ -9,7 +9,7 @@ static bool needsApplicationPressure(quic_context_t *context)
     ww_quic_engine_storage(context->engine, &storage);
     buffer_budget_cost_t queued       = bufferbudgetGetUsage(&context->application_budget);
     size_t               bytes        = queued.bytes + storage.send_bytes;
-    size_t               entries      = quicApplicationEntries(context) + storage.send_entries;
+    size_t               entries      = bufferqueueGetEntryCount(&context->application) + storage.send_entries;
     size_t               charge       = queued.charge + storage.send_allocation;
     size_t               charge_limit = (size_t) state->max_bytes * 2;
     /* A small socket read can retain a large pool allocation. Apply pressure
@@ -193,23 +193,9 @@ static sbuf_t *takePayload(quic_context_t *context, ww_quic_event_t event)
         return NULL;
     }
     sbuf_t *buffer = bufferpoolGetBestFit(context->pool, length, padding);
-    if (length > sbufGetWritableCapacity(buffer))
-    {
-        char reason[160];
-        snprintf(reason,
-                 sizeof(reason),
-                 "output buffer capacity is insufficient "
-                 "(payload_bytes=%u, writable_capacity_bytes=%zu)",
-                 length,
-                 sbufGetWritableCapacity(buffer));
-        bufferpoolReuseBuffer(context->pool, buffer);
-        quicFail(context, reason);
-        return NULL;
-    }
-    memoryCopy(sbufGetMutablePtr(buffer), wire ? staged : event.data, length);
+    sbufAppendBytesInPlace(buffer, wire ? staged : event.data, length);
     if (! wire)
         ww_quic_engine_consume(context->engine, &event);
-    sbufSetLength(buffer, length);
     return buffer;
 }
 
@@ -219,20 +205,16 @@ static bool quicWriteApplication(quic_context_t *context)
     {
         return false;
     }
-    if (context->active_application == NULL)
-    {
-        context->active_application =
-            bufferqueuePopFrontReserved(&context->application, &context->application_reservation);
-    }
-    sbuf_t *buffer = context->active_application;
+    buffer_queue_t *queue  = &context->application;
+    const sbuf_t   *buffer = bufferqueueFront(queue);
     if (buffer == NULL)
     {
         return false;
     }
-    size_t length = sbufGetLength(buffer);
+    const size_t length = sbufGetLength(buffer);
     if (length == 0)
     {
-        quicReleaseActiveApplication(context);
+        bufferpoolReuseBuffer(context->pool, bufferqueuePopFront(queue));
         return true;
     }
     uint32_t          chunk = (uint32_t) min(length, (size_t) WW_QUIC_WRITE_CHUNK);
@@ -241,7 +223,7 @@ static bool quicWriteApplication(quic_context_t *context)
     ww_quic_engine_storage(context->engine, &storage);
     buffer_budget_cost_t pending = bufferbudgetGetUsage(&context->application_budget);
     /* The original allocation remains charged until its suffix is consumed. */
-    if (storage.send_entries + quicApplicationEntries(context) + (length > chunk ? 1 : 0) > state->max_buffers ||
+    if (storage.send_entries + bufferqueueGetEntryCount(queue) + (length > chunk ? 1 : 0) > state->max_buffers ||
         storage.send_allocation + pending.charge + chunk > (size_t) state->max_bytes * 2)
     {
         if (storage.send_entries == 0)
@@ -262,12 +244,10 @@ static bool quicWriteApplication(quic_context_t *context)
     {
         return ww_quic_engine_closed(context->engine);
     }
-    sbufShiftRight(buffer, chunk);
-    bufferbudgetReservationSetBytes(&context->application_reservation, sbufGetLength(buffer));
-    if (sbufGetLength(buffer) == 0)
-    {
-        quicReleaseActiveApplication(context);
-    }
+    if (chunk < length)
+        bufferqueueConsumeFrontPrefix(queue, chunk);
+    else
+        bufferpoolReuseBuffer(context->pool, bufferqueuePopFront(queue));
     return true;
 }
 
@@ -327,8 +307,8 @@ static bool quicAdvanceClose(quic_context_t *context)
             return false;
     }
     bool staged = false;
-    if (! context->fin_sent && context->active_application == NULL &&
-        bufferqueueGetEntryCount(&context->application) == 0 && ww_quic_engine_ready(context->engine))
+    if (! context->fin_sent && bufferqueueGetEntryCount(&context->application) == 0 &&
+        ww_quic_engine_ready(context->engine))
     {
         context->fin_sent = ww_quic_engine_finish(context->engine);
         staged            = context->fin_sent;

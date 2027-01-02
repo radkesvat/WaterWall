@@ -135,9 +135,9 @@ void authenticationserverCloseLine(tunnel_t *t, line_t *l, const char *reason)
  * any pressure or retirement it generated. */
 static void settleResponse(authenticationserver_lstate_t *ls)
 {
-    if (ls->active_response != NULL || ls->active_response_cost.budget == NULL)
+    if (ls->delivery_cost.budget == NULL)
         return;
-    bufferbudgetReservationRelease(&ls->active_response_cost);
+    bufferbudgetReservationRelease(&ls->delivery_cost);
     if (ls->reserved_charge != 0)
     {
         const size_t remaining = bufferbudgetGetUsage(&ls->response_budget).charge;
@@ -198,6 +198,33 @@ static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lst
     return false;
 }
 
+static sbuf_t *takeResponseChunk(authenticationserver_lstate_t *ls, const sbuf_t *front)
+{
+    const size_t   remaining = sbufGetLength(front);
+    const uint16_t padding   = bufferpoolGetSmallBufferPadding(ls->pool);
+    if (remaining > kAuthenticationServerOutputChunkSize)
+    {
+        sbuf_t *chunk = bufferpoolGetBestFit(ls->pool, kAuthenticationServerOutputChunkSize, padding);
+        sbufAppendBytesInPlace(chunk, sbufGetRawPtr(front), kAuthenticationServerOutputChunkSize);
+        bufferqueueConsumeFrontPrefix(&ls->response_queue, kAuthenticationServerOutputChunkSize);
+        return chunk;
+    }
+
+    /* Only the final handoff leaves the queue. Keep the original charge
+     * until delivery settles, even if the transport gets a compact tail. */
+    sbuf_t           *last = bufferqueuePopFrontReserved(&ls->response_queue, &ls->delivery_cost);
+    buffer_pool_fit_t fit;
+    const bool        fits = bufferpoolQueryBestFit(ls->pool, remaining, padding, &fit);
+    assert(fits);
+    discard fits;
+    if (sbufGetAllocationCharge(last) <= fit.allocation_charge)
+        return last;
+    sbuf_t *compact = bufferpoolGetBestFit(ls->pool, remaining, padding);
+    sbufAppendBytesInPlace(compact, sbufGetRawPtr(last), remaining);
+    bufferpoolReuseBuffer(ls->pool, last);
+    return compact;
+}
+
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh)
 {
     if (responseScheduled(t, l, ls))
@@ -207,14 +234,13 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
     unsigned remaining_chunks = kTunnelPayloadHandoffBytes / kAuthenticationServerOutputChunkSize;
     for (;;)
     {
-        if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
-            return true;
         /* A new response may submit one chunk in the request's turn.
          * A held consumer can stop later chunks without a queued event. */
         if (tunnelPayloadPending(l, false))
             return waitForResponseTurn(t, l, ls);
         settleResponse(ls);
-        if (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
+        const sbuf_t *front = bufferqueueFront(&ls->response_queue);
+        if (front == NULL)
             return true;
         if (! fresh || tunnelConsumerPaused(t, l, false))
         {
@@ -231,43 +257,7 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             return waitForResponseTurn(t, l, ls);
         --remaining_chunks;
         fresh = false;
-        if (ls->active_response == NULL)
-        {
-            ls->active_response = bufferqueuePopFrontReserved(&ls->response_queue, &ls->active_response_cost);
-            assert(ls->active_response != NULL);
-        }
-        sbuf_t        *backing   = ls->active_response;
-        const uint32_t remaining = sbufGetLength(backing);
-        const uint32_t length    = min(remaining, (uint32_t) kAuthenticationServerOutputChunkSize);
-        sbuf_t        *chunk;
-        if (length == remaining)
-        {
-            chunk               = backing;
-            ls->active_response = NULL;
-        }
-        else
-        {
-            chunk = bufferpoolGetBestFit(ls->pool, length, bufferpoolGetSmallBufferPadding(ls->pool));
-            sbufSetLength(chunk, length);
-            memoryCopy(sbufGetMutablePtr(chunk), sbufGetRawPtr(backing), length);
-            sbufShiftRight(backing, length);
-            bufferbudgetReservationSetBytes(&ls->active_response_cost, remaining - length);
-        }
-        /* A final tail of a large backing allocation must also be compacted;
-         * transports budget allocation charge, not just its remaining length. */
-        buffer_pool_fit_t fit;
-        const bool fits = bufferpoolQueryBestFit(ls->pool, length, bufferpoolGetSmallBufferPadding(ls->pool), &fit);
-        assert(fits);
-        discard fits;
-        if (sbufGetAllocationCharge(chunk) > fit.allocation_charge)
-        {
-            sbuf_t *compact = bufferpoolGetBestFit(ls->pool, length, bufferpoolGetSmallBufferPadding(ls->pool));
-            sbufSetLength(compact, length);
-            memoryCopy(sbufGetMutablePtr(compact), sbufGetRawPtr(chunk), length);
-            bufferpoolReuseBuffer(ls->pool, chunk);
-            chunk = compact;
-        }
-        tunnelPrevDownstreamPayload(t, l, chunk);
+        tunnelPrevDownstreamPayload(t, l, takeResponseChunk(ls, front));
         if (l->aborting)
             return false;
     }
@@ -295,8 +285,7 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
      * reserved across reverse feedback and pending dispatch work. */
     if (! tunnelDeliveryPending(l, false))
         settleResponse(ls);
-    const bool fresh = ls->active_response == NULL && ls->active_response_cost.budget == NULL &&
-                       bufferqueueGetEntryCount(&ls->response_queue) == 0;
+    const bool fresh = ls->delivery_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0;
     if (! authenticationserverReserveResponseCharge(tunnelGetState(t), ls, sbufGetQueueCharge(response)) ||
         ! bufferqueueTryPushBack(&ls->response_queue, &response))
     {

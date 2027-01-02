@@ -103,7 +103,7 @@ static bool muxCreditCost(uint32_t slots, uint16_t padding, mux_credit_cost_t *c
 
     // Two partial blocks per queue. The iterative receiver reconstructs at
     // most one first frame at a time, so scratch is shared across slots.
-    // Reinserting a partial head can also duplicate one block in Debug.
+    // Inserting a new packed block can duplicate it in Debug.
     // Adding one byte converts the strict receive limits into inclusive costs.
     const uint64_t partial   = 2ULL * cost->block_charge;
     const uint64_t temporary = scratch + cost->block_charge;
