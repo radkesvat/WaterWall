@@ -361,7 +361,7 @@ setting nobody chose. This applies to every field in the table, not only to
 | `splice` | boolean | `true` | Allow splice on eligible stream chains. `false` disables splice for every chain. Platform support and support from every node are still required; packet chains remain ineligible. |
 | `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort startup tuning for TCP socket-buffer limits and, with `splice` enabled, RAM-based TCP memory thresholds. |
 | `tcp-stack-receive-budget` | integer | By [RAM profile](#ram-profile) | Per-worker userspace TCP receive-window target. An explicit value takes precedence. Use `0` to disable adaptation or a whole byte count from `65536` to `1073741824`. |
-| `lwip-memory-budget` | integer | `536870912` (512 MiB) | Process-wide byte ceiling for growable userspace stack pools and charged retained packet storage. Accepts whole numbers from `1048576` to the smaller of the platform's `SIZE_MAX` and `9223372036854775807`. |
+| `lwip-memory-budget` | integer | By [RAM profile](#ram-profile) | Process-wide byte ceiling for growable userspace stack pools and charged retained packet storage. Accepts whole numbers from `1048576` to the smaller of the platform's `SIZE_MAX` and `9223372036854775807`. |
 | `lwip-max-tcp-flows` | integer | `655360` | Process-wide maximum TCP connection-state objects, including handshakes and closing connections. |
 | `lwip-max-udp-flows` | integer | `65536` | Process-wide maximum UDP connection-state objects. |
 | `lwip-max-tcp-listeners` | integer | `1024` | Process-wide maximum userspace TCP listener objects. |
@@ -390,7 +390,6 @@ Recommended example:
     "mtu": 1500,
     "splice": true,
     "tcp-tune": true,
-    "lwip-memory-budget": 536870912,
     "lwip-max-tcp-flows": 655360,
     "lwip-max-udp-flows": 65536,
     "lwip-max-tcp-listeners": 1024,
@@ -507,9 +506,9 @@ stop startup. TCP, UDP and listener defaults shown above are for the standard
 build; a custom build can supply different defaults. Explicit core settings take
 precedence.
 
-Pools acquire storage as demand grows. Setting a large object limit does not
-preallocate that number of objects, and setting a 512 MiB budget does not reserve
-512 MiB at startup. The memory budget charges allocated pool storage, its headers
+Pools acquire storage as demand grows. WaterWall does not reserve the entire
+byte budget or preallocate every allowed object at startup.
+The memory budget charges allocated pool storage, its headers
 and alignment, storage held in worker caches, CTP packet-handoff storage in both
 directions, and PTC input buffers while their custom pbuf retains them. Application
 pending/ACK queues and receive staging after pbuf ownership ends have separate
@@ -632,6 +631,12 @@ Integer values are also accepted:
 | `4` | M2 memory profile | 64 MiB | 64 | 8 MiB |
 | `5` | L1 memory profile | 256 MiB | 64 | 12 MiB |
 | `6` | L2 memory profile | 512 MiB | 64 | 16 MiB |
+
+The whole process shares one `lwip-memory-budget`. It defaults to **512 MiB**
+for profiles `0` through `4`, **1 GiB** for `5` and **2 GiB** for `6` (`"server"`).
+Omitting both settings selects `"server"` and 2 GiB. An explicit byte count
+overrides the profile. For example, `"lwip-memory-budget": 536870912` caps
+the stack at 512 MiB even on `"server"`.
 
 Both [MuxClient](../tunnels/MuxClient/description.md#ram-profile-defaults) and
 [MuxServer](../tunnels/MuxServer/description.md#ram-profile-defaults) use this profile for

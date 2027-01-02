@@ -156,7 +156,6 @@ static void initCoreSettings(void)
     settings->ram_profile = DEFAULT_RAM_PROFILE;
 
     settings->lwip_capacity = (ww_lwip_capacity_config_t) {
-        .memory_budget = WW_LWIP_DEFAULT_MEMORY_BUDGET,
         .tcp_flows     = WW_LWIP_DEFAULT_TCP_FLOWS,
         .udp_flows     = WW_LWIP_DEFAULT_UDP_FLOWS,
         .tcp_listeners = WW_LWIP_DEFAULT_TCP_LISTENERS,
@@ -1035,6 +1034,19 @@ static void parseRamProfileOfMiscJson(const cJSON *misc_obj)
     }
 }
 
+static uint64_t defaultLwipMemoryBudget(unsigned int ram_profile)
+{
+    switch (ram_profile)
+    {
+    case kRamProfileL1Memory:
+        return 2 * WW_LWIP_DEFAULT_MEMORY_BUDGET;
+    case kRamProfileL2Memory:
+        return 4 * WW_LWIP_DEFAULT_MEMORY_BUDGET;
+    default:
+        return WW_LWIP_DEFAULT_MEMORY_BUDGET;
+    }
+}
+
 static bool parseResourceLimits(const cJSON *misc_obj)
 {
     /* The JSON reader preserves signed 64-bit integer tokens exactly. Allocation
@@ -1051,10 +1063,8 @@ static bool parseResourceLimits(const cJSON *misc_obj)
         startupFailureRecord(1);
         return false;
     }
-    if (memory_status == kJsonValuePresent)
-    {
-        settings->lwip_capacity.memory_budget = (uint64_t) memory_budget;
-    }
+    settings->lwip_capacity.memory_budget =
+        memory_status == kJsonValuePresent ? (uint64_t) memory_budget : defaultLwipMemoryBudget(settings->ram_profile);
 
     const struct
     {
@@ -1156,10 +1166,6 @@ static void parseMiscPartOfJson(cJSON *misc_obj)
         startupFailureRecord(1);
         return;
     }
-    if (! parseResourceLimits(misc_obj))
-    {
-        return;
-    }
 
     int64_t                   ooseq_pbufs = 0;
     const json_value_status_t ooseq_status =
@@ -1213,6 +1219,10 @@ static void parseMiscPartOfJson(cJSON *misc_obj)
 #ifndef WATERWALL_CORE_SETTINGS_PREFLIGHT
         printf("misc block unspecified in json, using defaults. cpu cores: %d\n", settings->workers_count);
 #endif
+    }
+    if (! parseResourceLimits(misc_obj))
+    {
+        return;
     }
     settings->tcp_stack_receive_budget = receive_budget_status == kJsonValuePresent
                                              ? (uint32_t) receive_budget

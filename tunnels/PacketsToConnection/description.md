@@ -212,7 +212,7 @@ under `misc` in `core.json`, not in the node's `settings`:
 
 | Core setting | Standard default | Resource |
 | --- | ---: | --- |
-| `lwip-memory-budget` | `536870912` (512 MiB) | Pool storage and charged retained packet storage |
+| `lwip-memory-budget` | By [RAM profile](../../core/readme.md#ram-profile) | Pool storage and charged retained packet storage |
 | `lwip-max-tcp-flows` | `655360` | TCP connection-state objects, including handshake and closing states |
 | `lwip-max-udp-flows` | `65536` | UDP connection-state objects |
 | `lwip-max-tcp-listeners` | `1024` | TCP listener objects |
@@ -222,9 +222,9 @@ under `misc` in `core.json`, not in the node's `settings`:
 Object limits accept whole numbers in `1..4294967295`. The byte budget accepts
 whole numbers from `1048576` to the smaller of the target's `SIZE_MAX` and
 `9223372036854775807`. Invalid values fail startup; changes require a restart.
-Custom builds can change TCP, UDP and listener defaults; explicit core settings
-win. More workers do not multiply these process-wide limits, and `ram-profile`
-does not change them.
+Custom builds can change TCP, UDP and listener defaults. Explicit core settings
+take precedence. The RAM profile sets the default byte budget and leaves the five
+object limits unchanged. All workers share these limits.
 
 Storage grows on demand within both the byte ceiling and the relevant object
 limit. The budget charges pool slabs, their headers and alignment, free objects

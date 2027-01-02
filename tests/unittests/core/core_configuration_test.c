@@ -206,22 +206,23 @@ static int testProfileDefaults(void)
     const struct
     {
         const char *profile;
-        uint32_t    budget_mib;
+        uint32_t    receive_mib;
+        uint32_t    memory_mib;
         uint32_t    ooseq_pbufs;
         uint32_t    timeout_ms;
     } profiles[] = {
-        {"0", 2, 32, 60000},
-        {"1", 2, 32, 60000},
-        {"2", 8, 32, 90000},
-        {"3", 16, 32, 150000},
-        {"4", 64, 64, 240000},
-        {"5", 256, 64, 390000},
-        {"6", 512, 64, 600000},
-        {"\"minimal\"", 2, 32, 60000},
-        {"\"ultralow\"", 2, 32, 60000},
-        {"\"client\"", 16, 32, 150000},
-        {"\"client-larger\"", 64, 64, 240000},
-        {"\"server\"", 512, 64, 600000},
+        {"0", 2, 512, 32, 60000},
+        {"1", 2, 512, 32, 60000},
+        {"2", 8, 512, 32, 90000},
+        {"3", 16, 512, 32, 150000},
+        {"4", 64, 512, 64, 240000},
+        {"5", 256, 1024, 64, 390000},
+        {"6", 512, 2048, 64, 600000},
+        {"\"minimal\"", 2, 512, 32, 60000},
+        {"\"ultralow\"", 2, 512, 32, 60000},
+        {"\"client\"", 16, 512, 32, 150000},
+        {"\"client-larger\"", 64, 512, 64, 240000},
+        {"\"server\"", 512, 2048, 64, 600000},
     };
     for (size_t i = 0; i < ARRAY_SIZE(profiles); ++i)
     {
@@ -231,7 +232,8 @@ static int testProfileDefaults(void)
         CHECK(length > 0 && (size_t) length < sizeof(json));
         CHECK(testParse(json) && testPreflight(json));
         const struct core_settings_s *settings = getCoreSettings();
-        CHECK(settings->tcp_stack_receive_budget == profiles[i].budget_mib * 1024U * 1024U);
+        CHECK(settings->tcp_stack_receive_budget == profiles[i].receive_mib * 1024U * 1024U);
+        CHECK(settings->lwip_capacity.memory_budget == profiles[i].memory_mib * 1024ULL * 1024ULL);
         CHECK(settings->lwip_ooseq_pbufs == profiles[i].ooseq_pbufs);
         CHECK(settings->line_close_timeout_ms == 0);
         CHECK(globalstateLineCloseTimeoutMS(settings->ram_profile, settings->line_close_timeout_ms) ==
@@ -387,16 +389,25 @@ static int testLwipOoseqPbufs(void)
 
 static int testLwipCapacity(void)
 {
-    const char *defaults[] = {
-        "{\"configs\":[\"nodes.json\"]}",
-        "{\"configs\":[\"nodes.json\"],\"misc\":{}}",
-        "{\"configs\":[\"nodes.json\"],\"misc\":{\"workers\":1,\"ram-profile\":\"minimal\"}}",
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(defaults); ++i)
+    const uint64_t server_budget = UINT64_C(2147483648);
+    const struct
     {
-        CHECK(testParse(defaults[i]));
+        const char *json;
+        uint64_t    memory_budget;
+    } cases[] = {
+        {"{\"configs\":[\"nodes.json\"]}", server_budget},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", server_budget},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"workers\":1,\"ram-profile\":\"minimal\"}}", UINT64_C(536870912)},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":5,\"lwip-memory-budget\":2147483648}}",
+         UINT64_C(2147483648)},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-memory-budget\":536870912,\"ram-profile\":6}}",
+         UINT64_C(536870912)},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        CHECK(testPreflight(cases[i].json) && testParse(cases[i].json));
         const ww_lwip_capacity_config_t *capacity = &getCoreSettings()->lwip_capacity;
-        CHECK(capacity->memory_budget == WW_LWIP_DEFAULT_MEMORY_BUDGET);
+        CHECK(capacity->memory_budget == cases[i].memory_budget);
         CHECK(capacity->tcp_flows == WW_LWIP_DEFAULT_TCP_FLOWS);
         CHECK(capacity->udp_flows == WW_LWIP_DEFAULT_UDP_FLOWS);
         CHECK(capacity->tcp_listeners == WW_LWIP_DEFAULT_TCP_LISTENERS);
@@ -473,7 +484,7 @@ static int testLwipCapacity(void)
             {
                 CHECK(actual[j] == (j == key ? valid_limits[i] : default_limits[j]));
             }
-            CHECK(capacity->memory_budget == WW_LWIP_DEFAULT_MEMORY_BUDGET);
+            CHECK(capacity->memory_budget == server_budget);
             destroyCoreSettings();
         }
     }
