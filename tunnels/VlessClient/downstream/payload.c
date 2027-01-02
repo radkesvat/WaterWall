@@ -27,8 +27,7 @@ static input_result_t drainUdp(tunnel_t *t, line_t *l, line_t *application, stre
 input_result_t vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed ||
-        (ls->kind == kVlessClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
+    if (ls->kind == kVlessClientLineKindUdpCarrier && (! ls->peer || ! tunnelDispatchAdmitCallback(ls->peer, t)))
     {
         while (inputHasItem(input))
             inputDrop(input);
@@ -57,7 +56,7 @@ input_result_t vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_
         vlessclientTryCompleteTcp(t, l, ls);
         return kInputReady;
     }
-    return drainUdp(t, l, ls->application_line, stream, false);
+    return drainUdp(t, l, ls->peer, stream, false);
 }
 
 static void finishUdp(tunnel_t *t, line_t *l, line_t *application)
@@ -81,7 +80,7 @@ static void finishUdp(tunnel_t *t, line_t *l, line_t *application)
 void vlessclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed || ! tunnelInputHasItem(t, l, false))
+    if ((ls->kind == kVlessClientLineKindUdpCarrier && ! ls->peer) || ! tunnelInputHasItem(t, l, false))
         return;
     if (! ls->response_complete)
     {
@@ -90,25 +89,25 @@ void vlessclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
     assert(ls->kind == kVlessClientLineKindUdpCarrier);
     tunnelDeferFinish(t, l);
-    finishUdp(t, l, ls->application_line);
+    finishUdp(t, l, ls->peer);
 }
 
 void vlessclientProgress(tunnel_t *t, line_t *line)
 {
     vlessclient_lstate_t *ls = lineGetState(line, t);
-    if (ls->carrier_line)
+    if (! ls->peer)
+        return;
+    if (ls->kind == kVlessClientLineKindUdpApplication)
     {
-        proxyClientApplicationProgress(t, line, ls->carrier_line);
+        proxyClientApplicationProgress(t, line, ls->peer);
         return;
     }
-    if (! ls->application_line)
-        return;
     if (tunnelFinishIsDeferred(t, line))
     {
-        finishUdp(t, line, ls->application_line);
+        finishUdp(t, line, ls->peer);
         return;
     }
-    pairedPressureProgress(t, line, ls->application_line, true);
+    pairedPressureProgress(t, line, ls->peer, true);
     if (tunnelNotified(t, line, true, kNotifyPressure) && firstPayloadWindowIsDue(&ls->first_payload))
         vlessclientSendIdleHeader(ls);
 }

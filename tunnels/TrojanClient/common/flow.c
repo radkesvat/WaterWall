@@ -1,12 +1,11 @@
 #include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 
-static void sendDueRequest(tunnel_t *t, line_t *l)
+static void sendDueRequest(trojanclient_lstate_t *ls)
 {
-    trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload))
-        return;
-
+    assert(! ls->request_sent && firstPayloadWindowIsDue(&ls->first_payload));
+    tunnel_t *t = ls->tunnel;
+    line_t   *l = ls->line;
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
         tunnelCloseFrom(t, l);
     else if (ls->kind == kTrojanClientLineKindDirect)
@@ -15,13 +14,10 @@ static void sendDueRequest(tunnel_t *t, line_t *l)
 
 void trojanclientSendIdleHeader(trojanclient_lstate_t *ls)
 {
-    line_t                *line = ls->line;
-    tunnel_t              *t    = ls->tunnel;
-    if (ls->phase == kTrojanClientPhaseClosed || ls->request_sent)
+    if (ls->kind == kTrojanClientLineKindUdpCarrier &&
+        (! ls->peer || ! proxyClientIdleCarrierReady(ls->tunnel, ls->line, ls->peer)))
         return;
-    if (ls->kind == kTrojanClientLineKindUdpCarrier && ! proxyClientIdleCarrierReady(t, line, ls->application_line))
-        return;
-    sendDueRequest(t, line);
+    sendDueRequest(ls);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
@@ -53,29 +49,12 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     switch (firstPayloadWindowArm(&ls->first_payload, t, l, firstPayloadWindowNotified, ls))
     {
     case kFirstPayloadWindowArmDue:
-        sendDueRequest(t, l);
+        sendDueRequest(ls);
         break;
     case kFirstPayloadWindowArmFailed:
         tunnelCloseFrom(t, l);
         break;
     case kFirstPayloadWindowArmed:
         break;
-    }
-}
-
-void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
-{
-    if (ls->phase == kTrojanClientPhaseClosed)
-        return;
-    assert(ls->kind != kTrojanClientLineKindUdpApplication);
-    if (ls->kind == kTrojanClientLineKindDirect)
-    {
-        ls->phase = kTrojanClientPhaseEstablished;
-        tunnelPrevDownstreamEst(t, l);
-    }
-    else if (ls->phase != kTrojanClientPhaseEstablished)
-    {
-        ls->phase = kTrojanClientPhaseEstablished;
-        tunnelPrevDownstreamEst(t, ls->application_line);
     }
 }

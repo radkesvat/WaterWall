@@ -21,12 +21,10 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
 {
     line_t                *carrier    = lineCreateForTunnel(t, lineGetWID(l));
     trojanclient_lstate_t *carrier_ls = lineGetState(carrier, t);
-    trojanclientLinestateInitialize(carrier_ls, carrier);
-    carrier_ls->tunnel           = t;
-    carrier_ls->kind             = kTrojanClientLineKindUdpCarrier;
-    carrier_ls->application_line = l;
+    *carrier_ls =
+        (trojanclient_lstate_t) {.line = carrier, .peer = l, .kind = kTrojanClientLineKindUdpCarrier, .tunnel = t};
     setLineProtocol(carrier, IP_PROTO_TCP);
-    ls->carrier_line = carrier;
+    ls->peer = carrier;
     trojanclientStartNext(t, carrier, l);
     if (lineCanStartWork(carrier, t))
         pairedPressureStart(t, l, carrier);
@@ -38,15 +36,15 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
 void trojanclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    line_t *peer = ls->kind == kTrojanClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
+    line_t                *peer = ls->peer;
     if (peer != NULL)
     {
         trojanclient_lstate_t *other = lineGetState(peer, t);
         const bool             app   = ls->kind == kTrojanClientLineKindUdpApplication;
+        assert(other->peer == l);
         pairedPressureStop(t, app ? l : peer, app ? peer : l);
-        other->application_line = other->carrier_line = NULL;
-        other->phase                                  = kTrojanClientPhaseClosed;
-        ls->application_line = ls->carrier_line = NULL;
+        other->peer = NULL;
+        ls->peer    = NULL;
         proxyClientClosePeer(t, peer, app, reason);
     }
     trojanclientLinestateDestroy(ls);

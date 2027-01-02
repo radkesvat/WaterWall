@@ -8,8 +8,7 @@ void vlessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     vlessclient_lstate_t *ls     = lineGetState(l, t);
     address_context_t    *target = lineGetDestinationAddressContext(l);
 
-    vlessclientLinestateInitialize(ls, l);
-    ls->tunnel = t;
+    *ls = (vlessclient_lstate_t) {.line = l, .tunnel = t};
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->dns_policy.resolve && UNLIKELY(! vlessclientApplyTargetContext(t, l)))

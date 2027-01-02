@@ -9,15 +9,14 @@ input_result_t vlessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t 
     const bool            udp    = ls->kind == kVlessClientLineKindUdpApplication;
     const size_t          length = inputLength(input);
     assert(ls->kind != kVlessClientLineKindUdpCarrier);
-    if (UNLIKELY(ls->phase == kVlessClientPhaseClosed ||
-                 (udp && (length > kVlessMaxUdpBody || ! tunnelDispatchAdmitCallback(ls->carrier_line, t))) ||
+    if (UNLIKELY((udp && (! ls->peer || length > kVlessMaxUdpBody || ! tunnelDispatchAdmitCallback(ls->peer, t))) ||
                  (! udp && ! ls->request_sent && length == 0)))
     {
         inputDrop(input);
         return kInputReady;
     }
 
-    line_t               *next    = udp ? ls->carrier_line : l;
+    line_t               *next    = udp ? ls->peer : l;
     vlessclient_lstate_t *next_ls = lineGetState(next, t);
     sbuf_t *buf = udp ? inputTake(input) : streamTakeBody(input, next_ls->request_sent ? 0 : kVlessMaxRequestLen);
     if (! buf)

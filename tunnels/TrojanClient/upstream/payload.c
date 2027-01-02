@@ -11,15 +11,14 @@ input_result_t trojanclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
     const bool             udp    = ls->kind == kTrojanClientLineKindUdpApplication;
     const size_t           length = inputLength(input);
     assert(ls->kind != kTrojanClientLineKindUdpCarrier);
-    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed ||
-                 (udp && (length > kTrojanMaxUdpBody || ! tunnelDispatchAdmitCallback(ls->carrier_line, t))) ||
+    if (UNLIKELY((udp && (! ls->peer || length > kTrojanMaxUdpBody || ! tunnelDispatchAdmitCallback(ls->peer, t))) ||
                  (! udp && ! ls->request_sent && length == 0)))
     {
         inputDrop(input);
         return kInputReady;
     }
 
-    line_t                *next    = udp ? ls->carrier_line : l;
+    line_t                *next    = udp ? ls->peer : l;
     trojanclient_lstate_t *next_ls = lineGetState(next, t);
     sbuf_t *buf = udp ? inputTake(input) : streamTakeBody(input, next_ls->request_sent ? 0 : kTrojanMaxRequestLen);
     if (! buf)

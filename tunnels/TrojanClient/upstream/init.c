@@ -8,8 +8,7 @@ void trojanclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     trojanclient_lstate_t *ls     = lineGetState(l, t);
     address_context_t     *target = lineGetDestinationAddressContext(l);
 
-    trojanclientLinestateInitialize(ls, l);
-    ls->tunnel = t;
+    *ls = (trojanclient_lstate_t) {.line = l, .tunnel = t};
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->dns_policy.resolve && UNLIKELY(! trojanclientApplyTargetContext(t, l)))

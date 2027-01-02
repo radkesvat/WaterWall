@@ -4,22 +4,21 @@
 input_result_t trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed ||
-        (ls->kind == kTrojanClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
-    {
-        while (inputHasItem(input))
-            inputDrop(input);
-        return kInputReady;
-    }
     assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
         inputForward(input);
         return kInputReady;
     }
+    if (! ls->peer || ! tunnelDispatchAdmitCallback(ls->peer, t))
+    {
+        while (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
+    }
     stream_input_t *stream = inputStream(input);
     streamDiscardEmpty(stream);
-    return trojanclientDrainUdp(t, l, ls->application_line, stream, false);
+    return trojanclientDrainUdp(t, l, ls->peer, stream, false);
 }
 
 static void finishUdp(tunnel_t *t, line_t *l, line_t *application)
@@ -43,29 +42,29 @@ static void finishUdp(tunnel_t *t, line_t *l, line_t *application)
 void trojanclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed || ! tunnelInputHasItem(t, l, false))
+    if (! ls->peer || ! tunnelInputHasItem(t, l, false))
         return;
     assert(ls->kind == kTrojanClientLineKindUdpCarrier);
     tunnelDeferFinish(t, l);
-    finishUdp(t, l, ls->application_line);
+    finishUdp(t, l, ls->peer);
 }
 
 void trojanclientProgress(tunnel_t *t, line_t *line)
 {
     trojanclient_lstate_t *ls = lineGetState(line, t);
-    if (ls->carrier_line)
+    if (! ls->peer)
+        return;
+    if (ls->kind == kTrojanClientLineKindUdpApplication)
     {
-        proxyClientApplicationProgress(t, line, ls->carrier_line);
+        proxyClientApplicationProgress(t, line, ls->peer);
         return;
     }
-    if (! ls->application_line)
-        return;
     if (tunnelFinishIsDeferred(t, line))
     {
-        finishUdp(t, line, ls->application_line);
+        finishUdp(t, line, ls->peer);
         return;
     }
-    pairedPressureProgress(t, line, ls->application_line, true);
+    pairedPressureProgress(t, line, ls->peer, true);
     if (tunnelNotified(t, line, true, kNotifyPressure) && firstPayloadWindowIsDue(&ls->first_payload))
         trojanclientSendIdleHeader(ls);
 }

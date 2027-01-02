@@ -3,14 +3,12 @@
 #include "interface.h"
 #include "structure.h"
 
-void vlessclientLinestateInitialize(vlessclient_lstate_t *ls, line_t *l);
 void vlessclientLinestateDestroy(vlessclient_lstate_t *ls);
 
 void vlessclientTunnelstateDestroy(vlessclient_tstate_t *ts);
 bool vlessclientApplyTargetContext(tunnel_t *t, line_t *l);
 void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
 void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application);
-void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
 
 void vlessclientSendIdleHeader(vlessclient_lstate_t *ls);
 void vlessclientProgress(tunnel_t *t, line_t *line);

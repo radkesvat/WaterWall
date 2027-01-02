@@ -175,8 +175,8 @@ static void ownerFinish(tunnel_t *t, line_t *l)
     twfRequire(l == f.application, "Finish reached owner on carrier line");
     if (f.carrier != NULL && f.carrier != l)
     {
-        const trojanclient_lstate_t *peer = lineGetState(f.carrier, f.t);
-        twfRequire(! lineCanStartWork(f.carrier, f.t) && peer->application_line == NULL,
+        const trojanclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
+        twfRequire(! lineCanStartWork(f.carrier, f.t) && carrier->peer == NULL,
                    "owner notification left the carrier attached to its application");
     }
     if (f.expect_init_refusal)
@@ -809,6 +809,42 @@ static void parkAfterDatagrams(void)
     twfRequire(tunnelInputBytes(f.t, f.carrier, false) == tail && tunnelInputAwaitingResume(f.t, f.carrier, false) &&
                    tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity),
                "completed UDP frame did not park behind the full application");
+}
+
+/* A protected source closes on its own line while an earlier event on
+ * the other line still waits for the outer callback to return. */
+static void detachWithQueuedPeerEvent(void *closing)
+{
+    const bool application = closing == f.application;
+    line_t    *peer        = application ? f.carrier : f.application;
+    if (application)
+        tunnelDownstreamEst(f.t, peer);
+    else
+        tunnelUpstreamPayload(f.t, peer, bytes("A", 1, false, 320));
+    twfRequire(lineRunnableEventCount(peer) != 0, "peer event was not queued");
+    tunnelCloseFrom(application ? f.prev : f.next, closing);
+
+    const trojanclient_lstate_t *ls = lineGetState(peer, f.t);
+    twfRequire(ls->peer == NULL &&
+                   ls->kind == (application ? kTrojanClientLineKindUdpCarrier : kTrojanClientLineKindUdpApplication),
+               "detached UDP peer lost its role or retained its link before queued delivery");
+}
+
+static void testDetachedUdpPeer(void)
+{
+    for (unsigned app = 0; app < 2; ++app)
+    {
+        twfSetCase(app ? "UDP application closes before queued carrier Est"
+                       : "UDP carrier closes before queued upload");
+        begin(true, "127.0.0.1", 128, 0, false);
+        line_t *closing = app ? f.application : f.carrier;
+        twfRequire(tunnelRunRoot(app ? f.prev : f.next, closing, detachWithQueuedPeerEvent, closing),
+                   "UDP owner callback refused");
+        twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && ! f.requests && ! f.ests &&
+                       f.finishes == ! app && f.transport_finishes == app && twfComponentTimers(f.env.loop) == 0,
+                   "detached UDP peer leaked work or missed the opposite Finish");
+        end();
+    }
 }
 
 static void testCarrierFinish(void)
@@ -1720,6 +1756,7 @@ int main(void)
     testLargeDatagramRun(true);
     testUdpRetention();
     testMalformed();
+    testDetachedUdpPeer();
     testCarrierFinish();
     testLimits(128);
     testLimits(128 * 1024);

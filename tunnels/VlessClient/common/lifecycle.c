@@ -20,12 +20,10 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
 {
     line_t               *carrier    = lineCreateForTunnel(t, lineGetWID(l));
     vlessclient_lstate_t *carrier_ls = lineGetState(carrier, t);
-    vlessclientLinestateInitialize(carrier_ls, carrier);
-    carrier_ls->tunnel           = t;
-    carrier_ls->kind             = kVlessClientLineKindUdpCarrier;
-    carrier_ls->application_line = l;
+    *carrier_ls =
+        (vlessclient_lstate_t) {.line = carrier, .peer = l, .kind = kVlessClientLineKindUdpCarrier, .tunnel = t};
     setLineProtocol(carrier, IP_PROTO_TCP);
-    ls->carrier_line = carrier;
+    ls->peer = carrier;
     vlessclientStartNext(t, carrier, l);
     if (lineCanStartWork(carrier, t))
         pairedPressureStart(t, l, carrier);
@@ -37,15 +35,15 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
 void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    line_t *peer             = ls->kind == kVlessClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
+    line_t               *peer = ls->peer;
     if (peer != NULL)
     {
         vlessclient_lstate_t *other = lineGetState(peer, t);
         const bool            app   = ls->kind == kVlessClientLineKindUdpApplication;
+        assert(other->peer == l);
         pairedPressureStop(t, app ? l : peer, app ? peer : l);
-        other->application_line = other->carrier_line = NULL;
-        other->phase                                  = kVlessClientPhaseClosed;
-        ls->application_line = ls->carrier_line = NULL;
+        other->peer = NULL;
+        ls->peer    = NULL;
         proxyClientClosePeer(t, peer, app, reason);
     }
     vlessclientLinestateDestroy(ls);

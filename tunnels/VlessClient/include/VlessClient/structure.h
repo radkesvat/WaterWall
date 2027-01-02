@@ -6,13 +6,6 @@
 #include "VlessCommon/protocol.h"
 #include "wwapi.h"
 
-typedef enum vlessclient_phase_e
-{
-    kVlessClientPhaseClosed = 0,
-    kVlessClientPhaseIdle,
-    kVlessClientPhaseEstablished // Transport Est published; protocol readiness is independent.
-} vlessclient_phase_t;
-
 typedef enum vlessclient_line_kind_e
 {
     kVlessClientLineKindDirect = 0,
@@ -41,15 +34,13 @@ typedef struct vlessclient_tstate_s
 
 typedef struct vlessclient_lstate_s
 {
-    /* This state belongs to line. Direct/application lines are borrowed;
-     * VlessClient owns each UDP carrier. Both association links detach on close. */
+    /* Direct TCP and the UDP application are borrowed. The UDP application
+     * and its owned carrier keep their roles after both peer links are cleared. */
     line_t                 *line;
-    line_t                 *application_line; // Carrier's borrowed application line.
-    line_t                 *carrier_line;     // Application's dependent TCP carrier.
+    line_t                 *peer;
     vlessclient_line_kind_t kind;
-    vlessclient_phase_t     phase;
 
-    /* Worker-owned transport, dispatch and parser flags share storage. */
+    bool udp_est_sent : 1; // Only the UDP carrier maps Est once.
     bool request_sent : 1;
     bool response_complete : 1;
 
