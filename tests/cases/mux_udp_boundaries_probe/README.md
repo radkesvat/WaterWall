@@ -17,9 +17,13 @@ Exercises UdpOverTcp datagram framing over Mux byte streams with the topology in
 
 `mux-client.mode="fixed-connections-count"`, `mux-client.per-worker-connections-count=1`.
 
-One child sends an empty first datagram and receives an empty reply before
-exchanging nonempty datagrams. Each empty datagram travels through the MUX
-stream as the two UdpOverTcp length bytes `00 00`.
+The TCP carrier can start listening before the UDP ingress binds. The probe
+waits up to five seconds for both listener messages in its private `stdout.log`
+so the first datagram can open a Mux child without any warmup traffic.
+
+The first client opens its child with an empty datagram and receives an empty
+reply before exchanging nonempty datagrams. Each empty datagram travels through
+the Mux stream as the two UdpOverTcp length bytes `00 00`.
 
 The [probe](probe.py) describes the exchange and its byte/order/exit assertions. It runs against the private copy made by the probe runner.
 

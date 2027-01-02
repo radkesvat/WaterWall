@@ -2,6 +2,7 @@
 """Check UdpOverTcp datagram framing over MUX byte streams across a real TCP carrier in both directions."""
 
 import contextlib
+from pathlib import Path
 import socket
 import time
 
@@ -14,16 +15,22 @@ CARRIER = ("127.0.0.1", 26791)
 SERVICE = ("127.0.0.1", 26792)
 
 
-def wait_for_listener() -> None:
+def wait_for_listeners() -> None:
+    # TCP can listen before UDP binds. Keep the empty datagram as the first send.
+    log = Path("stdout.log")
+    listeners = (
+        f"SocketManager: listening on {INGRESS[0]}:[{INGRESS[1]}] (UDP)",
+        f"SocketManager: listening on {CARRIER[0]}:[{CARRIER[1]}] (TCP)",
+    )
     deadline = time.monotonic() + 5.0
     while True:
-        try:
-            with socket.create_connection(CARRIER, timeout=0.25):
-                return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.02)
+        output = log.read_text(errors="replace") if log.exists() else ""
+        missing = [listener for listener in listeners if listener not in output]
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for {', '.join(missing)}")
+        time.sleep(0.02)
 
 
 def response(payload: bytes) -> bytes:
@@ -51,7 +58,7 @@ def main() -> None:
             client.bind(("127.0.0.1", 0))
             client.settimeout(2.0)
 
-        wait_for_listener()
+        wait_for_listeners()
 
         # Each UDP association has its own UdpOverTcp-framed Mux child stream.
         peers = {}
