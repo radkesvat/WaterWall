@@ -276,12 +276,10 @@ static void discardPayload(line_t *line, sbuf_t *payload)
         lineReuseBuffer(line, payload);
 }
 
-/* Only normal-line events that can follow Init. The callback still gets
- * the real tunnel so its outgoing edge and dispatch identity stay intact. */
+/* A transparent slot needs only Est and Payload callbacks. The dispatcher
+ * propagates Finish itself. Keep the real tunnel's edge and identity. */
 static const tunnel_t transparentHandlers = {
     .fnEstD     = tunnelDefaultDownstreamEst,
-    .fnFinishU  = tunnelDefaultUpstreamFinish,
-    .fnFinishD  = tunnelDefaultDownstreamFinish,
     .fnPayloadU = tunnelDefaultUpstreamPayload,
     .fnPayloadD = tunnelDefaultDownstreamPayload,
 };
@@ -872,11 +870,12 @@ static bool canAnswerOpenFailure(line_t *line, tunnel_t *first)
     for (tunnel_t *t = first; t; t = lineNeighbor(line, t, false))
     {
         const line_dispatch_slot_t *slot = dispatchSlot(line, t);
-        if ((! lineCanStartWork(line, t) && ! tunnelIsTransparentForLine(t, line)) ||
-            ! lineInputIsStream(line, t, true) || ! tunnelCanSend(t, line, false))
+        const bool                  active = lineCanStartWork(line, t);
+        if ((! active && ! tunnelIsTransparentForLine(t, line)) || ! lineInputIsStream(line, t, true) ||
+            ! tunnelCanSend(t, line, false))
             return false;
         if (slot->open_role == kOpenFailureAnswer)
-            return ! tunnelIsTransparentForLine(t, line) && ! tunnelStreamReaderGone(t, line, false);
+            return active;
         if (slot->open_role != kOpenFailureRelay)
             return false;
     }
@@ -1310,7 +1309,7 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
     {
         assert(! frame->upstream && event->sender);
         if (slot->open_role == kOpenFailureStop ||
-            (slot->open_role == kOpenFailureAnswer && (frame->transparent || ! lineCanStartWork(line, t))))
+            (slot->open_role == kOpenFailureAnswer && ! lineCanStartWork(line, t)))
         {
             dispatchFailInput(line, t, false, kLineFailureDelivery);
             return false;

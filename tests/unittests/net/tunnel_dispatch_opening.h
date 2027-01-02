@@ -60,6 +60,29 @@ static void caseOpeningFailure(twf_worker_env_t *env)
         checkDeath(line);
     }
 
+    twfSetCase("an answering slot must still own its protocol when rejection arrives");
+    for (unsigned queued = 0; queued < 2; ++queued)
+    {
+        line_t *line = openingLine(true);
+        wloopEnterOperation();
+        if (queued)
+            wloopInvokeControlCallback(env->loop, rejectFromControl, line);
+        makeTransparent(path[kB], line);
+        checkTransparent(path[kB], line);
+        if (! queued)
+        {
+            twfRequire(! tunnelTryRejectOpen(path[kE], line, kLineFailureConnect, ECONNREFUSED),
+                       "a transparent answerer accepted an opening rejection");
+            tunnelFailLine(path[kE], line);
+        }
+        wloopLeaveOperation(env->loop);
+        twfRequire(line->aborting && line->failure.cause == kLineFailureConnect &&
+                       (! queued || line->failure.abort_cause == kLineFailureDelivery),
+                   "rejection reached a retired answering protocol");
+        twfRequireEqualText(events.seq, queued ? "DC" : "", "rejection reached the client without an answerer");
+        checkDeath(line);
+    }
+
     twfSetCase("a failed opening seals before runnable input and cannot complete an observed write");
     path[kA]->fnFinishD = path[kB]->fnFinishD = path[kD]->fnFinishD = observeRejection;
     enum

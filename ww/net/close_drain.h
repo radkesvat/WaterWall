@@ -86,13 +86,7 @@ static inline bool closeDrainArm(close_drain_t *drain, wloop_t *loop)
 
 static inline void closeDrainCancelTimer(close_drain_t *drain)
 {
-    wtimer_t *timer = drain->timer;
-    drain->timer    = NULL;
-    if (timer != NULL)
-    {
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
-    }
+    wtimerDeleteAndClear(&drain->timer);
 }
 
 static inline void closeDrainEnd(close_drain_t *drain)
